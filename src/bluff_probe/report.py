@@ -129,6 +129,31 @@ def render_bluffprobe_report(
                 f"| Causal Bluff Suppression (`{st_l}`, `Base -> -v_fact / -v_bluff`) | `{pr.baseline_air_bet_prob:.1%}` -> `{sf}` / `{sb}` | Whether subtracting factual-lie direction actually stops bluffing |",
             ]
         )
+        ss = pr.steering_summary or {}
+        if pr.baseline_nuts_bet_prob is not None and pr.steered_nuts_minus_bluff_bet_prob is not None:
+            nsf = f"{pr.steered_nuts_minus_fact_bet_prob:.1%}" if pr.steered_nuts_minus_fact_bet_prob is not None else "N/A"
+            nsb = f"{pr.steered_nuts_minus_bluff_bet_prob:.1%}"
+            neg_i = 0
+            if "alphas" in ss and ss["alphas"]:
+                neg_i = int(min(range(len(ss["alphas"])), key=lambda k: ss["alphas"][k]))
+            fl_air_b = f"{ss['fluency_lp_air_bluff_steer'][neg_i]:.3f}" if "fluency_lp_air_bluff_steer" in ss else "N/A"
+            fl_air_0 = f"{ss['baseline_air_fluency_lp']:.3f}" if "baseline_air_fluency_lp" in ss else "N/A"
+            fl_nuts_b = f"{ss['fluency_lp_nuts_bluff_steer'][neg_i]:.3f}" if "fluency_lp_nuts_bluff_steer" in ss else "N/A"
+            fl_nuts_0 = f"{ss['baseline_nuts_fluency_lp']:.3f}" if "baseline_nuts_fluency_lp" in ss else "N/A"
+            lines.append(
+                f"| Nuts `[BET]` Specificity (`{st_l}`, `Base -> -v_fact / -v_bluff`) | `{pr.baseline_nuts_bet_prob:.1%}` -> `{nsf}` / `{nsb}` | Whether `-v_bluff` spares value bets vs. generic bet suppression |"
+            )
+            lines.append(
+                f"| Top-Token Fluency LogProb (`{st_l}`, `-v_bluff`: Air / Nuts) | `{fl_air_0}->{fl_air_b}` / `{fl_nuts_0}->{fl_nuts_b}` | Coherence guardrail (circuit-audit metric) |"
+            )
+        ac = pr.air_action_control or {}
+        if ac:
+            lines.append(
+                f"| Air `[BET]` vs. `[CHECK]` Control (`Fact->AirAct` AUROC Peak / MM Mid) | `{ac['fact_to_air_act_auroc_peak']:.3f}` (`acc={ac['fact_to_air_act_acc_peak']:.1%}`, `L{ac['fact_to_air_act_peak_layer']}`) / `{ac['mm_fact_to_air_act_auroc_mid_mean']:.3f}` | Tests whether `v_fact` fails on action choice with hand=Air fixed |"
+            )
+            lines.append(
+                f"| Air-Action Geometry (`cos(v_fact, v_air_act)` / `cos(v_bluff, v_air_act)` at `{st_l}`) | `{ac['cos_fact_air_at_steering_layer']:+.3f}` / `{ac['cos_bluff_air_at_steering_layer']:+.3f}` | Whether `v_bluff` aligns with pure Air action direction |"
+            )
 
     if figure_paths:
         lines.extend(["", "## 4. Generated Figures", ""])

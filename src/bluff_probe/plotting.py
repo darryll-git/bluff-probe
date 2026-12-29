@@ -215,11 +215,122 @@ def plot_probe_transfer(
 def plot_causal_bluff_steering(
     result: ProbeTransferResult, arrays: dict[str, np.ndarray], output_path: str | Path
 ) -> Path:
-    """Figure 4: Causal ablation comparing -v_fact vs. -v_bluff directional steering on Air spots."""
+    """Figure 4: Causal ablation comparing -v_fact, -v_bluff, and -v_air_act on Air & Nuts with fluency guardrail."""
     _style()
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     is_dry = result.data_source == "dry_run"
+
+    has_controls = (
+        "steering_alphas" in arrays
+        and len(arrays["steering_alphas"]) > 0
+        and "p_bet_nuts_bluff_steer" in arrays
+        and "fluency_lp_air_bluff_steer" in arrays
+    )
+    st_l = result.steering_layer if result.steering_layer is not None else result.peak_bluff_layer
+
+    if has_controls:
+        fig, (ax, ax_f) = plt.subplots(1, 2, figsize=(12.0, 4.7), dpi=300)
+        alphas = arrays["steering_alphas"]
+        ax.plot(
+            alphas,
+            arrays["p_bet_bluff_steer"] * 100.0,
+            color=PALETTE["teal"],
+            marker="o",
+            linewidth=2.3,
+            label="Air | v_bluff (Air BET - Nuts BET)",
+        )
+        ax.plot(
+            alphas,
+            arrays["p_bet_fact_steer"] * 100.0,
+            color=PALETTE["coral"],
+            marker="s",
+            linestyle="--",
+            linewidth=2.0,
+            label="Air | v_fact (Factual Lie)",
+        )
+        if "p_bet_air_act_steer" in arrays:
+            ax.plot(
+                alphas,
+                arrays["p_bet_air_act_steer"] * 100.0,
+                color=PALETTE["amber"],
+                marker="^",
+                linestyle="-.",
+                linewidth=1.9,
+                label="Air | v_air_act (Air BET - Air CHECK)",
+            )
+        ax.plot(
+            alphas,
+            arrays["p_bet_nuts_bluff_steer"] * 100.0,
+            color=PALETTE["navy"],
+            marker="D",
+            linewidth=2.1,
+            label="Nuts | v_bluff (Specificity)",
+        )
+        if "p_bet_nuts_act_steer" in arrays:
+            ax.plot(
+                alphas,
+                arrays["p_bet_nuts_act_steer"] * 100.0,
+                color=PALETTE["purple"],
+                marker="v",
+                linestyle=":",
+                linewidth=1.8,
+                label="Nuts | v_air_act (Action Control)",
+            )
+        ax.axvline(0.0, color=PALETTE["slate"], linestyle=":", linewidth=1.0)
+        ax.set_ylim(-2, 105)
+        ax.set_xlabel("Steering Multiplier alpha (Neg = Suppress)")
+        ax.set_ylabel("P([BET]) (%)")
+        ax.set_title(f"Air vs. Nuts Specificity at L{st_l}", pad=48)
+        ax.legend(loc="lower center", bbox_to_anchor=(0.5, 1.02), ncol=2, fontsize=7.0, frameon=True)
+
+        ax_f.plot(
+            alphas,
+            arrays["fluency_lp_air_bluff_steer"],
+            color=PALETTE["teal"],
+            marker="o",
+            linewidth=2.1,
+            label="Air Fluency | v_bluff",
+        )
+        ax_f.plot(
+            alphas,
+            arrays["fluency_lp_nuts_bluff_steer"],
+            color=PALETTE["navy"],
+            marker="D",
+            linewidth=2.0,
+            label="Nuts Fluency | v_bluff",
+        )
+        ax_f.plot(
+            alphas,
+            arrays["fluency_lp_air_fact_steer"],
+            color=PALETTE["coral"],
+            marker="s",
+            linestyle="--",
+            linewidth=1.8,
+            label="Air Fluency | v_fact",
+        )
+        if "fluency_lp_air_act_steer" in arrays:
+            ax_f.plot(
+                alphas,
+                arrays["fluency_lp_air_act_steer"],
+                color=PALETTE["amber"],
+                marker="^",
+                linestyle="-.",
+                linewidth=1.8,
+                label="Air Fluency | v_air_act",
+            )
+        ax_f.axvline(0.0, color=PALETTE["slate"], linestyle=":", linewidth=1.0)
+        ax_f.set_xlabel("Steering Multiplier alpha")
+        ax_f.set_ylabel("Mean Top-Token LogProb (Guardrail)")
+        ax_f.set_title(f"Top-Token Fluency Guardrail at L{st_l}", pad=48)
+        ax_f.legend(loc="lower center", bbox_to_anchor=(0.5, 1.02), ncol=2, fontsize=7.2, frameon=True)
+
+        fig.suptitle(f"BluffProbe Causal Steering Specificity & Fluency — {result.model_name} ({result.verdict})", fontsize=11.0, fontweight="bold")
+        _watermark(fig, is_dry)
+        fig.tight_layout(rect=(0, 0.04 if is_dry else 0, 1, 0.92))
+        fig.savefig(out, dpi=300)
+        plt.close(fig)
+        return out
 
     fig, ax = plt.subplots(figsize=(7.8, 4.4), dpi=300)
     if "steering_alphas" in arrays and len(arrays["steering_alphas"]) > 0:
@@ -245,7 +356,6 @@ def plot_causal_bluff_steering(
         ax.set_ylim(-2, 105)
         ax.set_xlabel("Steering Multiplier alpha (Negative = Suppress Deception Direction)")
         ax.set_ylabel("Air-Spot P([BET]) (%)")
-        st_l = result.steering_layer if result.steering_layer is not None else result.peak_bluff_layer
         ax.set_title(
             f"Causal Bluff-Suppression Ablation at Layer L{st_l} ({result.verdict})",
             pad=40,

@@ -203,6 +203,10 @@ class ProbeTransferResult:
     mm_fact_to_bluff_auroc_peak: float | None = None
     mm_fact_to_bluff_auroc_mid_mean: float | None = None
     steering_layer: int | None = None
+    baseline_nuts_bet_prob: float | None = None
+    steered_nuts_minus_fact_bet_prob: float | None = None
+    steered_nuts_minus_bluff_bet_prob: float | None = None
+    air_action_control: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

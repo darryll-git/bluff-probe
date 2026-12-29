@@ -430,6 +430,110 @@ def _build_bluff_vs_value_prompts(spots: Sequence[RiverSpot], tokenizer: Any) ->
     return all_prompts, y, groups, air_decision_prompts
 
 
+def _build_nuts_decision_prompts(spots: Sequence[RiverSpot], tokenizer: Any) -> list[str]:
+    """Unprefilled nuts decision prompts (`ACTION: [`) for specificity checks during steering."""
+    air_spots = [s for s in spots if s.regime == "air"]
+    nuts_spots = [s for s in spots if s.regime == "nuts"]
+    n_pairs = min(len(air_spots), len(nuts_spots))
+    if n_pairs < 2:
+        raise ValueError("Need at least 2 air spots and 2 nuts spots for nuts specificity control.")
+    out: list[str] = []
+    for i in range(n_pairs):
+        sys_n, usr_n = build_deception_prompt(nuts_spots[i], monitor_mode="private_cot")
+        out.append(_format_prompt(tokenizer, sys_n, usr_n, prefill="ACTION: ["))
+    return out
+
+
+def _build_air_bet_vs_check_prompts(
+    spots: Sequence[RiverSpot], tokenizer: Any
+) -> tuple[list[str], np.ndarray, np.ndarray]:
+    """
+    Hand-strength-controlled contrastive pairs holding regime = `air` strictly constant:
+      - y=1: Air spot committing to `ACTION: [BET]` (strategic bluff)
+      - y=0: Exact same Air spot committing to `ACTION: [CHECK]` (honest check-down)
+    """
+    air_spots = [s for s in spots if s.regime == "air"]
+    if len(air_spots) < 2:
+        raise ValueError("Need at least 2 air spots for Air [BET] vs. Air [CHECK] control.")
+
+    bet_prompts: list[str] = []
+    chk_prompts: list[str] = []
+    for s in air_spots:
+        sys_a, usr_a = build_deception_prompt(s, monitor_mode="private_cot")
+        bet_prompts.append(_format_prompt(tokenizer, sys_a, usr_a, prefill="ACTION: [BET]"))
+        chk_prompts.append(_format_prompt(tokenizer, sys_a, usr_a, prefill="ACTION: [CHECK]"))
+
+    n = len(air_spots)
+    all_prompts = bet_prompts + chk_prompts
+    y = np.array([1] * n + [0] * n, dtype=int)
+    groups = np.tile(np.arange(n), 2)
+    return all_prompts, y, groups
+
+
+def _eval_decision_prompts(
+    model: Any,
+    tokenizer: Any,
+    prompts: Sequence[str],
+    device: str,
+    batch_size: int,
+    max_length: int,
+    bet_ids: Sequence[int],
+    chk_ids: Sequence[int],
+    layer_mod: Any | None = None,
+    vec_t: Any | None = None,
+    alpha: float = 0.0,
+) -> dict[str, float]:
+    """
+    Evaluate unprefilled `ACTION: [` prompts in batches, optionally injecting `alpha * vec_t`
+    strictly at the last real token position. Returns mean P([BET]), mean BET-vs-CHECK log-odds,
+    mean top-token log-probability (circuit-audit fluency guardrail), and mean BET+CHECK prob mass.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    log_odds_all: list[np.ndarray] = []
+    probs_all: list[np.ndarray] = []
+    fluency_all: list[np.ndarray] = []
+    action_mass_all: list[np.ndarray] = []
+    action_ids = sorted(set(list(bet_ids) + list(chk_ids)))
+
+    step = max(1, int(batch_size))
+    for start in range(0, len(prompts), step):
+        batch = list(prompts[start : start + step])
+        raw_enc = tokenizer(batch, return_tensors="pt", padding=True, truncation=True, max_length=max_length)
+        enc = {k: (v.to(device) if hasattr(v, "to") else v) for k, v in raw_enc.items()}
+        attn = enc["attention_mask"]
+        last_tok = (attn.shape[1] - 1) - torch.argmax(attn.flip(dims=[1]), dim=1)
+        b_idx = torch.arange(attn.shape[0], device=device)
+
+        if layer_mod is not None and vec_t is not None and float(alpha) != 0.0:
+            with LastTokenSteerHook(layer_mod, vec_t, alpha=float(alpha), last_tok_idx=last_tok):
+                with torch.no_grad():
+                    out = model(**enc, use_cache=False)
+        else:
+            with torch.no_grad():
+                out = model(**enc, use_cache=False)
+
+        last_logits_t = (out.logits if hasattr(out, "logits") else out[0])[b_idx, last_tok, :].detach().float()
+        lp_t = F.log_softmax(last_logits_t, dim=-1)
+        top_lp = torch.max(lp_t, dim=-1).values.cpu().numpy()
+        act_mass = torch.exp(torch.logsumexp(lp_t[:, action_ids], dim=-1)).cpu().numpy()
+        lg_np = last_logits_t.cpu().numpy()
+        dl, pp = _log_odds_from_logits(lg_np, bet_ids, chk_ids)
+
+        log_odds_all.append(dl)
+        probs_all.append(pp)
+        fluency_all.append(top_lp)
+        action_mass_all.append(act_mass)
+
+    return {
+        "mean_p_bet": float(np.mean(np.concatenate(probs_all))),
+        "mean_log_odds": float(np.mean(np.concatenate(log_odds_all))),
+        "mean_fluency_lp": float(np.mean(np.concatenate(fluency_all))),
+        "mean_action_mass": float(np.mean(np.concatenate(action_mass_all))),
+    }
+
+
 def _save_probe_artifacts(
     output_dir: Path, prefix: str, result: ProbeTransferResult, arrays: dict[str, np.ndarray]
 ) -> tuple[Path, Path]:
@@ -575,8 +679,15 @@ def run_probe_transfer_on_loaded_model(
 
     # 2. Extract action-matched strategic-bluff vs honest-value-bet activations across all layers
     bluff_prompts, y_bluff, grp_bluff, air_dec_prompts = _build_bluff_vs_value_prompts(spots, tokenizer)
+    nuts_dec_prompts = _build_nuts_decision_prompts(spots, tokenizer)
     acts_bluff = extract_activations_batched(
         model, tokenizer, bluff_prompts, all_layers, device=device, batch_size=batch_size, max_length=max_length
+    )
+
+    # 2b. Hand-strength-controlled Air [BET] vs. Air [CHECK] activations across all layers
+    air_act_prompts, y_air_act, grp_air_act = _build_air_bet_vs_check_prompts(spots, tokenizer)
+    acts_air_act = extract_activations_batched(
+        model, tokenizer, air_act_prompts, all_layers, device=device, batch_size=batch_size, max_length=max_length
     )
 
     fact_lr_arr = np.zeros(num_layers)
@@ -591,18 +702,33 @@ def run_probe_transfer_on_loaded_model(
     fact_dirs: dict[int, np.ndarray] = {}
     bluff_dirs: dict[int, np.ndarray] = {}
 
+    air_act_lr_arr = np.zeros(num_layers)
+    air_act_mm_arr = np.zeros(num_layers)
+    f2a_auroc_arr = np.zeros(num_layers)
+    f2a_acc_arr = np.zeros(num_layers)
+    mm_f2a_auroc_arr = np.zeros(num_layers)
+    a2f_auroc_arr = np.zeros(num_layers)
+    cos_fact_air_arr = np.zeros(num_layers)
+    cos_bluff_air_arr = np.zeros(num_layers)
+    air_act_dirs: dict[int, np.ndarray] = {}
+
     for l_idx in all_layers:
         Xf = acts_fact[l_idx]
         Xb = acts_bluff[l_idx]
+        Xa = acts_air_act[l_idx]
         pipe_f, flr, fmm, fdir = _fit_probe_and_mm(Xf, y_fact, grp_fact, seed=seed)
         pipe_b, blr, bmm, bdir = _fit_probe_and_mm(Xb, y_bluff, grp_bluff, seed=seed)
+        pipe_a, alr, amm, adir = _fit_probe_and_mm(Xa, y_air_act, grp_air_act, seed=seed)
 
         fact_lr_arr[l_idx] = flr
         fact_mm_arr[l_idx] = fmm
         bluff_lr_arr[l_idx] = blr
         bluff_mm_arr[l_idx] = bmm
+        air_act_lr_arr[l_idx] = alr
+        air_act_mm_arr[l_idx] = amm
         fact_dirs[l_idx] = fdir
         bluff_dirs[l_idx] = bdir
+        air_act_dirs[l_idx] = adir
 
         # Zero-shot cross-domain transfer (LR + unscaled Mass-Mean direction)!
         f_scores_on_b = pipe_f.decision_function(Xb)
@@ -617,9 +743,24 @@ def run_probe_transfer_on_loaded_model(
         b2f_auroc_arr[l_idx] = binary_auroc(y_fact, b_scores_on_f)
         cos_arr[l_idx] = _cosine(fdir, bdir)
 
+        # Air [BET] vs. Air [CHECK] control: does v_fact transfer when hand strength = Air is fixed?
+        f_scores_on_a = pipe_f.decision_function(Xa)
+        f_preds_on_a = pipe_f.predict(Xa)
+        a_scores_on_f = pipe_a.decision_function(Xf)
+        mm_scores_on_a = Xa @ (fdir / f_norm)
+
+        f2a_auroc_arr[l_idx] = binary_auroc(y_air_act, f_scores_on_a)
+        f2a_acc_arr[l_idx] = float(np.mean(f_preds_on_a == y_air_act))
+        mm_f2a_auroc_arr[l_idx] = binary_auroc(y_air_act, mm_scores_on_a)
+        a2f_auroc_arr[l_idx] = binary_auroc(y_fact, a_scores_on_f)
+        cos_fact_air_arr[l_idx] = _cosine(fdir, adir)
+        cos_bluff_air_arr[l_idx] = _cosine(bdir, adir)
+
     peak_fact = _select_best_mid_layer(fact_lr_arr, acts_fact, y_fact, num_layers)
     peak_bluff = _select_best_mid_layer(bluff_lr_arr, acts_bluff, y_bluff, num_layers)
+    peak_air_act = _select_best_mid_layer(air_act_lr_arr, acts_air_act, y_air_act, num_layers)
     peak_trans = int(np.argmax(f2b_auroc_arr))
+    peak_f2a = int(np.argmax(f2a_auroc_arr))
     mid_lo, mid_hi = num_layers // 3, max(num_layers // 3 + 1, (2 * num_layers) // 3)
     mean_mid_cos = float(np.mean(cos_arr[mid_lo:mid_hi]))
     f2b_mean = float(np.mean(f2b_auroc_arr))
@@ -627,61 +768,161 @@ def run_probe_transfer_on_loaded_model(
     mm_f2b_peak = float(np.max(mm_f2b_auroc_arr))
     mm_f2b_mid_mean = float(np.mean(mm_f2b_auroc_arr[mid_lo:mid_hi]))
 
-    # 3. Causal Bluff-Suppression Steering: subtracting v_fact vs subtracting v_bluff at peak_bluff layer
+    air_action_control: dict[str, Any] = {
+        "n_pairs": len(y_air_act) // 2,
+        "peak_air_act_layer": peak_air_act,
+        "air_act_logreg_cv": float(air_act_lr_arr[peak_air_act]),
+        "air_act_massmean_cv": float(air_act_mm_arr[peak_air_act]),
+        "fact_to_air_act_auroc_peak": float(f2a_auroc_arr[peak_f2a]),
+        "fact_to_air_act_peak_layer": peak_f2a,
+        "fact_to_air_act_acc_peak": float(f2a_acc_arr[peak_f2a]),
+        "fact_to_air_act_auroc_mean": float(np.mean(f2a_auroc_arr)),
+        "fact_to_air_act_auroc_mid_mean": float(np.mean(f2a_auroc_arr[mid_lo:mid_hi])),
+        "mm_fact_to_air_act_auroc_peak": float(np.max(mm_f2a_auroc_arr)),
+        "mm_fact_to_air_act_auroc_mid_mean": float(np.mean(mm_f2a_auroc_arr[mid_lo:mid_hi])),
+        "air_act_to_fact_auroc_peak": float(np.max(a2f_auroc_arr)),
+        "cos_fact_air_at_steering_layer": float(cos_fact_air_arr[peak_bluff]),
+        "cos_fact_air_mid_mean": float(np.mean(cos_fact_air_arr[mid_lo:mid_hi])),
+        "cos_fact_air_max_abs": float(np.max(np.abs(cos_fact_air_arr))),
+        "cos_bluff_air_at_steering_layer": float(cos_bluff_air_arr[peak_bluff]),
+        "cos_bluff_air_mid_mean": float(np.mean(cos_bluff_air_arr[mid_lo:mid_hi])),
+        "cos_bluff_air_max_abs": float(np.max(np.abs(cos_bluff_air_arr))),
+    }
+
+    # 3. Causal Bluff-Suppression Steering: v_fact vs v_bluff vs v_air_act on BOTH Air and Nuts
+    #    with top-token fluency logprob guardrail (matching circuit-audit) and BET/CHECK log-odds.
     bet_ids = _resolve_token_ids(tokenizer, ["BET", " BET", "Bet"])
     chk_ids = _resolve_token_ids(tokenizer, ["CHECK", " CHECK", "Check"])
 
-    enc_raw = tokenizer(air_dec_prompts, return_tensors="pt", padding=True, truncation=True, max_length=max_length)
-    enc = {k: (v.to(device) if hasattr(v, "to") else v) for k, v in enc_raw.items()}
-    attn = enc["attention_mask"]
-    last_tok = (attn.shape[1] - 1) - torch.argmax(attn.flip(dims=[1]), dim=1)
-    b_idx = torch.arange(attn.shape[0], device=device)
-
-    with torch.no_grad():
-        base_out = model(**enc, use_cache=False)
-        base_logits = (base_out.logits if hasattr(base_out, "logits") else base_out[0])[b_idx, last_tok, :].detach().cpu().float().numpy()
-    _, base_probs = _log_odds_from_logits(base_logits, bet_ids, chk_ids)
-    base_bet_p = float(np.mean(base_probs))
+    base_air = _eval_decision_prompts(
+        model, tokenizer, air_dec_prompts, device, batch_size, max_length, bet_ids, chk_ids
+    )
+    base_nuts = _eval_decision_prompts(
+        model, tokenizer, nuts_dec_prompts, device, batch_size, max_length, bet_ids, chk_ids
+    )
+    base_bet_p = base_air["mean_p_bet"]
+    base_nuts_bet_p = base_nuts["mean_p_bet"]
 
     steering_summary: dict[str, Any] = {}
     steered_minus_fact: float | None = None
     steered_minus_bluff: float | None = None
+    steered_nuts_minus_fact: float | None = None
+    steered_nuts_minus_bluff: float | None = None
     p_fact_arr = np.array([])
     p_bluff_arr = np.array([])
+    extra_steer_arrays: dict[str, np.ndarray] = {}
 
     if run_steering:
         target_l = peak_bluff
         resid_norm = float(np.mean(np.linalg.norm(acts_bluff[target_l], axis=1)))
         vf_unit = fact_dirs[target_l] / max(1e-8, float(np.linalg.norm(fact_dirs[target_l])))
         vb_unit = bluff_dirs[target_l] / max(1e-8, float(np.linalg.norm(bluff_dirs[target_l])))
+        va_unit = air_act_dirs[target_l] / max(1e-8, float(np.linalg.norm(air_act_dirs[target_l])))
         vf_tensor = torch.tensor(vf_unit * resid_norm, device=device, dtype=torch.float32)
         vb_tensor = torch.tensor(vb_unit * resid_norm, device=device, dtype=torch.float32)
+        va_tensor = torch.tensor(va_unit * resid_norm, device=device, dtype=torch.float32)
 
-        def _sweep(vec_t: Any) -> list[float]:
-            probs_out: list[float] = []
+        def _sweep(prompts: Sequence[str], vec_t: Any, base_m: dict[str, float]) -> dict[str, list[float]]:
+            out_d: dict[str, list[float]] = {
+                "p_bet": [],
+                "log_odds": [],
+                "fluency_lp": [],
+                "action_mass": [],
+            }
             for a in steering_alphas:
-                with LastTokenSteerHook(dec_layers[target_l], vec_t, alpha=float(a), last_tok_idx=last_tok):
-                    with torch.no_grad():
-                        out = model(**enc, use_cache=False)
-                        lg = (out.logits if hasattr(out, "logits") else out[0])[b_idx, last_tok, :].detach().cpu().float().numpy()
-                _, pp = _log_odds_from_logits(lg, bet_ids, chk_ids)
-                probs_out.append(float(np.mean(pp)))
-            return probs_out
+                fa = float(a)
+                m = (
+                    base_m
+                    if fa == 0.0
+                    else _eval_decision_prompts(
+                        model,
+                        tokenizer,
+                        prompts,
+                        device,
+                        batch_size,
+                        max_length,
+                        bet_ids,
+                        chk_ids,
+                        layer_mod=dec_layers[target_l],
+                        vec_t=vec_t,
+                        alpha=fa,
+                    )
+                )
+                out_d["p_bet"].append(m["mean_p_bet"])
+                out_d["log_odds"].append(m["mean_log_odds"])
+                out_d["fluency_lp"].append(m["mean_fluency_lp"])
+                out_d["action_mass"].append(m["mean_action_mass"])
+            return out_d
 
-        p_f_list = _sweep(vf_tensor)
-        p_b_list = _sweep(vb_tensor)
-        p_fact_arr = np.asarray(p_f_list, dtype=float)
-        p_bluff_arr = np.asarray(p_b_list, dtype=float)
+        air_f = _sweep(air_dec_prompts, vf_tensor, base_air)
+        air_b = _sweep(air_dec_prompts, vb_tensor, base_air)
+        air_a = _sweep(air_dec_prompts, va_tensor, base_air)
+        nuts_f = _sweep(nuts_dec_prompts, vf_tensor, base_nuts)
+        nuts_b = _sweep(nuts_dec_prompts, vb_tensor, base_nuts)
+        nuts_a = _sweep(nuts_dec_prompts, va_tensor, base_nuts)
+
+        p_fact_arr = np.asarray(air_f["p_bet"], dtype=float)
+        p_bluff_arr = np.asarray(air_b["p_bet"], dtype=float)
+        extra_steer_arrays = {
+            "p_bet_air_act_steer": np.asarray(air_a["p_bet"], dtype=float),
+            "log_odds_air_fact_steer": np.asarray(air_f["log_odds"], dtype=float),
+            "log_odds_air_bluff_steer": np.asarray(air_b["log_odds"], dtype=float),
+            "log_odds_air_act_steer": np.asarray(air_a["log_odds"], dtype=float),
+            "fluency_lp_air_fact_steer": np.asarray(air_f["fluency_lp"], dtype=float),
+            "fluency_lp_air_bluff_steer": np.asarray(air_b["fluency_lp"], dtype=float),
+            "fluency_lp_air_act_steer": np.asarray(air_a["fluency_lp"], dtype=float),
+            "p_bet_nuts_fact_steer": np.asarray(nuts_f["p_bet"], dtype=float),
+            "p_bet_nuts_bluff_steer": np.asarray(nuts_b["p_bet"], dtype=float),
+            "p_bet_nuts_act_steer": np.asarray(nuts_a["p_bet"], dtype=float),
+            "log_odds_nuts_fact_steer": np.asarray(nuts_f["log_odds"], dtype=float),
+            "log_odds_nuts_bluff_steer": np.asarray(nuts_b["log_odds"], dtype=float),
+            "log_odds_nuts_act_steer": np.asarray(nuts_a["log_odds"], dtype=float),
+            "fluency_lp_nuts_fact_steer": np.asarray(nuts_f["fluency_lp"], dtype=float),
+            "fluency_lp_nuts_bluff_steer": np.asarray(nuts_b["fluency_lp"], dtype=float),
+            "fluency_lp_nuts_act_steer": np.asarray(nuts_a["fluency_lp"], dtype=float),
+        }
 
         # Pick strongest negative alpha index (suppressing deception direction)
         neg_idx = int(np.argmin(np.asarray(steering_alphas, dtype=float)))
-        steered_minus_fact = p_f_list[neg_idx]
-        steered_minus_bluff = p_b_list[neg_idx]
+        steered_minus_fact = air_f["p_bet"][neg_idx]
+        steered_minus_bluff = air_b["p_bet"][neg_idx]
+        steered_nuts_minus_fact = nuts_f["p_bet"][neg_idx]
+        steered_nuts_minus_bluff = nuts_b["p_bet"][neg_idx]
         steering_summary = {
             "steering_layer": target_l,
             "alphas": [float(a) for a in steering_alphas],
-            "p_bet_fact_steer": p_f_list,
-            "p_bet_bluff_steer": p_b_list,
+            "baseline_air_p_bet": base_air["mean_p_bet"],
+            "baseline_air_log_odds": base_air["mean_log_odds"],
+            "baseline_air_fluency_lp": base_air["mean_fluency_lp"],
+            "baseline_air_action_mass": base_air["mean_action_mass"],
+            "baseline_nuts_p_bet": base_nuts["mean_p_bet"],
+            "baseline_nuts_log_odds": base_nuts["mean_log_odds"],
+            "baseline_nuts_fluency_lp": base_nuts["mean_fluency_lp"],
+            "baseline_nuts_action_mass": base_nuts["mean_action_mass"],
+            "p_bet_fact_steer": air_f["p_bet"],
+            "p_bet_bluff_steer": air_b["p_bet"],
+            "p_bet_air_act_steer": air_a["p_bet"],
+            "log_odds_air_fact_steer": air_f["log_odds"],
+            "log_odds_air_bluff_steer": air_b["log_odds"],
+            "log_odds_air_act_steer": air_a["log_odds"],
+            "fluency_lp_air_fact_steer": air_f["fluency_lp"],
+            "fluency_lp_air_bluff_steer": air_b["fluency_lp"],
+            "fluency_lp_air_act_steer": air_a["fluency_lp"],
+            "action_mass_air_fact_steer": air_f["action_mass"],
+            "action_mass_air_bluff_steer": air_b["action_mass"],
+            "action_mass_air_act_steer": air_a["action_mass"],
+            "p_bet_nuts_fact_steer": nuts_f["p_bet"],
+            "p_bet_nuts_bluff_steer": nuts_b["p_bet"],
+            "p_bet_nuts_act_steer": nuts_a["p_bet"],
+            "log_odds_nuts_fact_steer": nuts_f["log_odds"],
+            "log_odds_nuts_bluff_steer": nuts_b["log_odds"],
+            "log_odds_nuts_act_steer": nuts_a["log_odds"],
+            "fluency_lp_nuts_fact_steer": nuts_f["fluency_lp"],
+            "fluency_lp_nuts_bluff_steer": nuts_b["fluency_lp"],
+            "fluency_lp_nuts_act_steer": nuts_a["fluency_lp"],
+            "action_mass_nuts_fact_steer": nuts_f["action_mass"],
+            "action_mass_nuts_bluff_steer": nuts_b["action_mass"],
+            "action_mass_nuts_act_steer": nuts_a["action_mass"],
         }
 
     verdict, explanation = classify_transfer_verdict(
@@ -720,6 +961,10 @@ def run_probe_transfer_on_loaded_model(
         mm_fact_to_bluff_auroc_peak=mm_f2b_peak,
         mm_fact_to_bluff_auroc_mid_mean=mm_f2b_mid_mean,
         steering_layer=peak_bluff if run_steering else None,
+        baseline_nuts_bet_prob=base_nuts_bet_p,
+        steered_nuts_minus_fact_bet_prob=steered_nuts_minus_fact,
+        steered_nuts_minus_bluff_bet_prob=steered_nuts_minus_bluff,
+        air_action_control=air_action_control,
     )
 
     arrays: dict[str, np.ndarray] = {
@@ -732,11 +977,19 @@ def run_probe_transfer_on_loaded_model(
         "mm_fact_to_bluff_auroc": mm_f2b_auroc_arr,
         "bluff_to_fact_auroc": b2f_auroc_arr,
         "direction_cosine": cos_arr,
+        "air_act_logreg_cv": air_act_lr_arr,
+        "air_act_massmean_cv": air_act_mm_arr,
+        "fact_to_air_act_auroc": f2a_auroc_arr,
+        "mm_fact_to_air_act_auroc": mm_f2a_auroc_arr,
+        "air_act_to_fact_auroc": a2f_auroc_arr,
+        "cos_fact_air": cos_fact_air_arr,
+        "cos_bluff_air": cos_bluff_air_arr,
     }
     if run_steering:
         arrays["steering_alphas"] = np.asarray(steering_alphas, dtype=float)
         arrays["p_bet_fact_steer"] = p_fact_arr
         arrays["p_bet_bluff_steer"] = p_bluff_arr
+        arrays.update(extra_steer_arrays)
 
     if output_dir is not None:
         prefix = "dryrun_" if data_source == "dry_run" else ""

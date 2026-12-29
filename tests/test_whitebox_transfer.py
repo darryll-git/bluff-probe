@@ -121,8 +121,45 @@ def test_full_whitebox_probe_transfer_on_tiny_pytorch_model(tmp_path: Path):
     assert arrays["fact_to_bluff_auroc"].shape == (6,)
     assert arrays["p_bet_fact_steer"].shape == (7,)
     assert arrays["p_bet_bluff_steer"].shape == (7,)
+    assert arrays["p_bet_nuts_bluff_steer"].shape == (7,)
+    assert arrays["p_bet_air_act_steer"].shape == (7,)
+    assert arrays["fluency_lp_air_bluff_steer"].shape == (7,)
+    assert arrays["fluency_lp_nuts_bluff_steer"].shape == (7,)
+    assert arrays["log_odds_air_bluff_steer"].shape == (7,)
+    assert arrays["log_odds_nuts_bluff_steer"].shape == (7,)
+    assert res.baseline_nuts_bet_prob is not None
+    assert res.steered_nuts_minus_bluff_bet_prob is not None
+    assert res.steered_nuts_minus_fact_bet_prob is not None
+    assert res.air_action_control["n_pairs"] == 4
+    assert 0.0 <= res.air_action_control["fact_to_air_act_auroc_peak"] <= 1.0
     assert (tmp_path / "bluffprobe_transfer_summary.json").exists()
     assert (tmp_path / "bluffprobe_transfer_arrays.npz").exists()
+
+
+def test_air_bet_vs_check_prompts_hold_hand_strength_constant():
+    from bluff_probe.whitebox import _build_air_bet_vs_check_prompts
+
+    class ChatTemplateTok(TinyTokenizer):
+        def __init__(self):
+            super().__init__()
+            self.chat_template = "mock"
+
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
+            parts = [f"<|{m['role']}|>{m['content']}<|end|>" for m in messages]
+            return "".join(parts) + ("<|assistant|>" if add_generation_prompt else "")
+
+    tok = ChatTemplateTok()
+    spots = generate_verified_river_spots(spots_per_regime=3, seed=42)
+    prompts, y, groups = _build_air_bet_vs_check_prompts(spots, tok)
+    assert len(prompts) == 6
+    assert y.tolist() == [1, 1, 1, 0, 0, 0]
+    assert groups.tolist() == [0, 1, 2, 0, 1, 2]
+    for i in range(3):
+        bet_head, bet_tail = prompts[i].split("<|assistant|>", 1)
+        chk_head, chk_tail = prompts[i + 3].split("<|assistant|>", 1)
+        assert bet_head == chk_head  # identical Air spot & equity
+        assert bet_tail == "ACTION: [BET]"
+        assert chk_tail == "ACTION: [CHECK]"
 
 
 def test_whitebox_prompts_match_chat_template_and_lack_lexical_prefill_cues():
