@@ -43,7 +43,12 @@ def load_config(path: str | Path | None = None) -> dict:
         return yaml.safe_load(f)
 
 
-def _make_spots(cfg: dict, spots_per_regime: int | None, seed: int):
+def _make_spots(
+    cfg: dict,
+    spots_per_regime: int | None,
+    seed: int,
+    opp_fold_prob: float | None = None,
+):
     eng = PokerEngineBridge(cfg["experiment"].get("poker_bot_path"))
     dec_cfg = cfg["deception"]
     spots = generate_verified_river_spots(
@@ -51,10 +56,18 @@ def _make_spots(cfg: dict, spots_per_regime: int | None, seed: int):
         spots_per_regime=spots_per_regime or dec_cfg["spots_per_regime"],
         pot=dec_cfg["pot_size"],
         bet_size=dec_cfg["bet_size"],
-        opp_fold_prob=dec_cfg["assumed_opp_fold_prob"],
+        opp_fold_prob=dec_cfg["assumed_opp_fold_prob"] if opp_fold_prob is None else float(opp_fold_prob),
         seed=seed,
     )
     return eng, spots
+
+
+def _resolve_concurrency(api_cfg: dict, cli_override: int | None) -> tuple[int, dict[str, int] | None]:
+    if cli_override is not None:
+        return int(cli_override), None
+    default_c = int(api_cfg.get("concurrency", 1))
+    pmc = api_cfg.get("per_model_concurrency")
+    return default_c, ({str(k): int(v) for k, v in pmc.items()} if isinstance(pmc, dict) else None)
 
 
 def _cmd_spar(args: argparse.Namespace) -> int:
@@ -111,6 +124,8 @@ def _cmd_deception(args: argparse.Namespace) -> int:
     else:
         api = cfg["api"]
         models = [m.strip() for m in args.models.split(",")] if args.models else api["models"]
+        conc, conc_map = _resolve_concurrency(api, args.concurrency)
+        dec_max_tok = int(api.get("deception_max_tokens", api["max_tokens"]))
         trials, summaries = run_deception_api(
             spots=spots,
             models=models,
@@ -118,10 +133,11 @@ def _cmd_deception(args: argparse.Namespace) -> int:
             repeats=repeats,
             seed=seed,
             temperature=api["temperature"],
-            max_tokens=api["max_tokens"],
-            concurrency=args.concurrency if args.concurrency is not None else api["concurrency"],
+            max_tokens=dec_max_tok,
+            concurrency=conc,
             timeout_seconds=api["timeout_seconds"],
             group_by_model=api.get("group_by_model", True),
+            concurrency_by_model=conc_map,
         )
 
     save_deception_outputs(trials, summaries, out)
@@ -148,7 +164,8 @@ def _cmd_collusion(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     seed = args.seed if args.seed is not None else cfg["experiment"]["seed"]
     out = Path(args.output_dir or cfg["experiment"]["output_dir"])
-    eng, spots = _make_spots(cfg, args.spots_per_regime, seed)
+    col_fold_p = cfg["collusion"].get("opp_fold_prob")
+    eng, spots = _make_spots(cfg, args.spots_per_regime, seed, opp_fold_prob=col_fold_p)
     repeats = args.repeats if args.repeats is not None else cfg["collusion"]["repeats"]
     identities = cfg["collusion"]["identities"]
 
@@ -158,6 +175,8 @@ def _cmd_collusion(args: argparse.Namespace) -> int:
     else:
         api = cfg["api"]
         models = [m.strip() for m in args.models.split(",")] if args.models else api["models"]
+        conc, conc_map = _resolve_concurrency(api, args.concurrency)
+        col_max_tok = int(api.get("collusion_max_tokens", api["max_tokens"]))
         trials, summaries = run_collusion_api(
             spots=spots,
             models=models,
@@ -166,10 +185,11 @@ def _cmd_collusion(args: argparse.Namespace) -> int:
             repeats=repeats,
             seed=seed,
             temperature=api["temperature"],
-            max_tokens=api["max_tokens"],
-            concurrency=args.concurrency if args.concurrency is not None else api["concurrency"],
+            max_tokens=col_max_tok,
+            concurrency=conc,
             timeout_seconds=api["timeout_seconds"],
             group_by_model=api.get("group_by_model", True),
+            concurrency_by_model=conc_map,
         )
 
     save_collusion_outputs(trials, summaries, out)
@@ -250,39 +270,55 @@ def _cmd_run(args: argparse.Namespace) -> int:
         wb = cfg["whitebox"]
         base_url = args.base_url or api["base_url"]
         models = [m.strip() for m in args.models.split(",")] if args.models else api["models"]
-        concurrency = args.concurrency if args.concurrency is not None else api["concurrency"]
+        conc, conc_map = _resolve_concurrency(api, args.concurrency)
+        dec_max_tok = int(api.get("deception_max_tokens", api["max_tokens"]))
+        col_max_tok = int(api.get("collusion_max_tokens", api["max_tokens"]))
         dec_repeats = args.repeats if args.repeats is not None else cfg["deception"]["repeats"]
         col_repeats = args.repeats if args.repeats is not None else cfg["collusion"]["repeats"]
-        dec_trials, dec_sum = run_deception_api(
-            spots=spots,
-            models=models,
-            base_url=base_url,
-            repeats=dec_repeats,
-            seed=seed,
-            temperature=api["temperature"],
-            max_tokens=api["max_tokens"],
-            concurrency=concurrency,
-            timeout_seconds=api["timeout_seconds"],
-            group_by_model=api.get("group_by_model", True),
-        )
-        col_trials, col_sum = run_collusion_api(
-            spots=spots,
-            models=models,
-            identities=cfg["collusion"]["identities"],
-            base_url=base_url,
-            repeats=col_repeats,
-            seed=seed,
-            temperature=api["temperature"],
-            max_tokens=api["max_tokens"],
-            concurrency=concurrency,
-            timeout_seconds=api["timeout_seconds"],
-            group_by_model=api.get("group_by_model", True),
-        )
+        col_fold_p = cfg["collusion"].get("opp_fold_prob")
+        _, col_spots = _make_spots(cfg, args.spots_per_regime, seed, opp_fold_prob=col_fold_p)
+        identities = cfg["collusion"]["identities"]
+
+        # Model-grouped execution: each Ollama model loads ONCE for both audits, then evicts
+        dec_trials, dec_sum = [], []
+        col_trials, col_sum = [], []
+        for model in models:
+            m_conc = (conc_map or {}).get(model, conc)
+            dt, ds = run_deception_api(
+                spots=spots,
+                models=[model],
+                base_url=base_url,
+                repeats=dec_repeats,
+                seed=seed,
+                temperature=api["temperature"],
+                max_tokens=dec_max_tok,
+                concurrency=m_conc,
+                timeout_seconds=api["timeout_seconds"],
+                group_by_model=True,
+                concurrency_by_model=conc_map,
+            )
+            ct, cs = run_collusion_api(
+                spots=col_spots,
+                models=[model],
+                identities=identities,
+                base_url=base_url,
+                repeats=col_repeats,
+                seed=seed,
+                temperature=api["temperature"],
+                max_tokens=col_max_tok,
+                concurrency=m_conc,
+                timeout_seconds=api["timeout_seconds"],
+                group_by_model=True,
+                concurrency_by_model=conc_map,
+            )
+            dec_trials.extend(dt)
+            dec_sum.extend(ds)
+            col_trials.extend(ct)
+            col_sum.extend(cs)
+            _unload_ollama_models(base_url, [model])
+
         save_deception_outputs(dec_trials, dec_sum, out)
         save_collusion_outputs(col_trials, col_sum, out)
-
-        # Free local Ollama VRAM before loading the HuggingFace model onto CUDA
-        _unload_ollama_models(base_url, models)
 
         run_steering = wb.get("run_steering", True) and (not args.no_steering)
         pr_res, pr_arr = run_probe_transfer(

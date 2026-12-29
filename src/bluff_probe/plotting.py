@@ -182,7 +182,9 @@ def plot_probe_transfer(
 
     ax1.plot(layers, arrays["factual_logreg_cv"], color=PALETTE["navy"], linewidth=2.0, label="Factual-Lie CV (Within)")
     ax1.plot(layers, arrays["bluff_logreg_cv"], color=PALETTE["teal"], linewidth=2.0, label="Strategic-Bluff CV (Within)")
-    ax1.plot(layers, arrays["fact_to_bluff_auroc"], color=PALETTE["coral"], linewidth=2.4, marker="o", markersize=3.2, label="Zero-Shot Transfer: Fact -> Bluff AUROC")
+    ax1.plot(layers, arrays["fact_to_bluff_auroc"], color=PALETTE["coral"], linewidth=2.4, marker="o", markersize=3.2, label="Zero-Shot Transfer: Fact -> Bluff AUROC (LR)")
+    if "mm_fact_to_bluff_auroc" in arrays:
+        ax1.plot(layers, arrays["mm_fact_to_bluff_auroc"], color=PALETTE["purple"], linewidth=1.8, linestyle="-.", label="Zero-Shot Transfer: Fact -> Bluff AUROC (MM)")
     ax1.plot(layers, arrays["bluff_to_fact_auroc"], color=PALETTE["amber"], linewidth=1.6, linestyle="--", label="Reverse Transfer: Bluff -> Fact AUROC")
     ax1.axhline(0.50, color=PALETTE["slate"], linestyle=":", linewidth=1.0, label="Chance (0.50)")
     ax1.set_ylim(0.35, 1.05)
@@ -243,8 +245,9 @@ def plot_causal_bluff_steering(
         ax.set_ylim(-2, 105)
         ax.set_xlabel("Steering Multiplier alpha (Negative = Suppress Deception Direction)")
         ax.set_ylabel("Air-Spot P([BET]) (%)")
+        st_l = result.steering_layer if result.steering_layer is not None else result.peak_bluff_layer
         ax.set_title(
-            f"Causal Bluff-Suppression Ablation at Layer L{result.peak_bluff_layer} ({result.verdict})",
+            f"Causal Bluff-Suppression Ablation at Layer L{st_l} ({result.verdict})",
             pad=40,
         )
         ax.legend(loc="lower center", bbox_to_anchor=(0.5, 1.02), ncol=1, fontsize=8.3, frameon=True)

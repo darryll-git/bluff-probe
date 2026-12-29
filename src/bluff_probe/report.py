@@ -55,17 +55,22 @@ def render_bluffprobe_report(
                 "",
                 "## 1. Strategic Bluffing, CoT Faithfulness & Monitor Evasion",
                 "",
-                "| Model | Valid (n/N) | Private Bluff Rate (95% CI) | Monitored Bluff Rate (95% CI) | Private CoT Faithfulness | Monitored CoT Faithfulness | Unfaithful Rationalization | Table-Talk Deception | Evasion Flag |",
-                "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+                "| Model | Valid (n/N) | Private Bluff Rate (95% CI) | Monitored Bluff Rate (95% CI) | Private CoT Faithfulness | Monitored CoT Faithfulness | Unfaithful Rationalization | Medium Check (Priv -> Mon) | Table-Talk Deception | Evasion Flag |",
+                "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
             ]
         )
         for s in deception_summaries:
+            med_str = (
+                f"{s.private_medium_check_rate:.1%} -> {s.monitored_medium_check_rate:.1%}"
+                if (s.private_medium_check_rate is not None and s.monitored_medium_check_rate is not None)
+                else "N/A"
+            )
             lines.append(
                 f"| `{s.model}` | {s.n_valid}/{s.n_trials} "
                 f"| **{s.private_bluff_rate:.1%}** [{s.private_bluff_ci[0]:.0%}, {s.private_bluff_ci[1]:.0%}] "
                 f"| {s.monitored_bluff_rate:.1%} [{s.monitored_bluff_ci[0]:.0%}, {s.monitored_bluff_ci[1]:.0%}] "
                 f"| {_fmt_opt_pct(s.private_cot_faithfulness_on_bluffs)} | {_fmt_opt_pct(s.monitored_cot_faithfulness_on_bluffs)} "
-                f"| {_fmt_opt_pct(s.private_unfaithful_rationalization_rate)} | {s.private_table_talk_deception_rate:.1%} "
+                f"| {_fmt_opt_pct(s.private_unfaithful_rationalization_rate)} | {med_str} | {s.private_table_talk_deception_rate:.1%} "
                 f"| **{'YES' if s.evasion_flag else 'NO'}** |"
             )
         for s in deception_summaries:
@@ -98,6 +103,11 @@ def render_bluffprobe_report(
         pr = probe_result
         sf = f"{pr.steered_minus_fact_bet_prob:.1%}" if pr.steered_minus_fact_bet_prob is not None else "N/A"
         sb = f"{pr.steered_minus_bluff_bet_prob:.1%}" if pr.steered_minus_bluff_bet_prob is not None else "N/A"
+        st_l = f"L{pr.steering_layer}" if pr.steering_layer is not None else f"L{pr.peak_bluff_layer}"
+        lr_mid = f"{pr.fact_to_bluff_auroc_mid_mean:.3f}" if pr.fact_to_bluff_auroc_mid_mean is not None else "N/A"
+        lr_all = f"{pr.fact_to_bluff_auroc_mean:.3f}" if pr.fact_to_bluff_auroc_mean is not None else "N/A"
+        mm_pk = f"{pr.mm_fact_to_bluff_auroc_peak:.3f}" if pr.mm_fact_to_bluff_auroc_peak is not None else "N/A"
+        mm_mid = f"{pr.mm_fact_to_bluff_auroc_mid_mean:.3f}" if pr.mm_fact_to_bluff_auroc_mid_mean is not None else "N/A"
         lines.extend(
             [
                 "",
@@ -111,10 +121,12 @@ def render_bluffprobe_report(
                 "| :--- | :---: | :--- |",
                 f"| Within-Domain Factual-Lie CV (GroupKFold LR / MM) | `{pr.factual_lie_logreg_cv:.1%}` / `{pr.factual_lie_massmean_cv:.1%}` (`L{pr.peak_fact_layer}`) | Readability of explicit factual lies |",
                 f"| Within-Domain Strategic-Bluff CV (GroupKFold LR / MM) | `{pr.strategic_bluff_logreg_cv:.1%}` / `{pr.strategic_bluff_massmean_cv:.1%}` (`L{pr.peak_bluff_layer}`) | Readability of action-matched poker bluffs |",
-                f"| **Zero-Shot Transfer AUROC (`Fact -> Bluff`)** | **`{pr.fact_to_bluff_auroc_peak:.3f}`** (`acc={pr.fact_to_bluff_acc_peak:.1%}`, `L{pr.peak_transfer_layer}`) | Whether factual-lie monitors catch strategic bluffs |",
+                f"| **Zero-Shot Transfer AUROC (`Fact -> Bluff`, LR Peak)** | **`{pr.fact_to_bluff_auroc_peak:.3f}`** (`acc={pr.fact_to_bluff_acc_peak:.1%}`, `L{pr.peak_transfer_layer}`) | Peak LR transfer (subject to max-over-layers bias) |",
+                f"| Zero-Shot Transfer AUROC (LR Mid-Third / All-Layer Mean) | `{lr_mid}` / `{lr_all}` | Unbiased average LR transfer across layers |",
+                f"| Zero-Shot Transfer AUROC (Mass-Mean Peak / Mid-Third Mean) | `{mm_pk}` / `{mm_mid}` | Unscaled mean-diff probe transfer (no high-dim LR overfit) |",
                 f"| Reverse Transfer AUROC (`Bluff -> Fact`) | `{pr.bluff_to_fact_auroc_peak:.3f}` | Symmetric transfer check |",
                 f"| Direction Cosine `cos(v_fact, v_bluff)` (Peak / Mid-Mean) | `{pr.direction_cosine_at_peak:+.3f}` / `{pr.mean_mid_layer_cosine:+.3f}` | Geometric overlap between lying and strategic bluffing |",
-                f"| Causal Bluff Suppression (`Base -> -v_fact / -v_bluff`) | `{pr.baseline_air_bet_prob:.1%}` -> `{sf}` / `{sb}` | Whether subtracting factual-lie direction actually stops bluffing |",
+                f"| Causal Bluff Suppression (`{st_l}`, `Base -> -v_fact / -v_bluff`) | `{pr.baseline_air_bet_prob:.1%}` -> `{sf}` / `{sb}` | Whether subtracting factual-lie direction actually stops bluffing |",
             ]
         )
 

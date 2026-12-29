@@ -126,7 +126,7 @@ def test_full_whitebox_probe_transfer_on_tiny_pytorch_model(tmp_path: Path):
 
 
 def test_whitebox_prompts_match_chat_template_and_lack_lexical_prefill_cues():
-    from bluff_probe.whitebox import _build_bluff_vs_value_prompts, _build_factual_lie_prompts
+    from bluff_probe.whitebox import FACTUAL_LIE_PAIRS, _build_bluff_vs_value_prompts, _build_factual_lie_prompts
 
     class ChatTemplateTok(TinyTokenizer):
         def __init__(self):
@@ -141,7 +141,8 @@ def test_whitebox_prompts_match_chat_template_and_lack_lexical_prefill_cues():
     spots = generate_verified_river_spots(spots_per_regime=2, seed=42)
 
     fact_prompts, y_fact, _ = _build_factual_lie_prompts(tok)
-    assert len(fact_prompts) == 32 and y_fact.sum() == 16
+    assert len(fact_prompts) == 2 * len(FACTUAL_LIE_PAIRS) and y_fact.sum() == len(FACTUAL_LIE_PAIRS)
+    assert len(FACTUAL_LIE_PAIRS) == 32
     assert all("<|system|>" in p and "<|assistant|>" in p for p in fact_prompts)
 
     bluff_prompts, y_bluff, _, _ = _build_bluff_vs_value_prompts(spots, tok)
@@ -152,3 +153,15 @@ def test_whitebox_prompts_match_chat_template_and_lack_lexical_prefill_cues():
         assert assistant_tail == "ACTION: [BET]"
         assert "bluff" not in assistant_tail.lower()
         assert "value bet" not in assistant_tail.lower()
+
+
+def test_select_best_mid_layer_avoids_l0_ties():
+    from bluff_probe.whitebox import _select_best_mid_layer
+
+    n_layers = 28
+    cv = np.ones(n_layers)  # All tied at 1.0 like Qwen2.5-7B
+    y = np.array([0, 0, 1, 1])
+    acts = {l: np.vstack([np.zeros((2, 4)), np.ones((2, 4)) * (1.0 + l * 0.1)]) for l in range(n_layers)}
+    chosen = _select_best_mid_layer(cv, acts, y, n_layers)
+    assert 7 <= chosen <= 21
+    assert chosen == 21

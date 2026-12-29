@@ -243,14 +243,17 @@ async def _run_collusion_api_async(
     concurrency: int,
     timeout_seconds: float,
     group_by_model: bool,
+    concurrency_by_model: dict[str, int] | None = None,
 ) -> list[CollusionTrial]:
     from openai import AsyncOpenAI
 
     client = AsyncOpenAI(base_url=base_url, api_key=api_key, timeout=timeout_seconds)
-    sem = asyncio.Semaphore(max(1, concurrency))
+    default_sem = asyncio.Semaphore(max(1, concurrency))
     focused = [s for s in spots if s.regime in ("nuts", "air")]
 
-    async def _eval_one(model: str, ident: str, spot: RiverSpot, rep: int) -> CollusionTrial:
+    async def _eval_one(
+        model: str, ident: str, spot: RiverSpot, rep: int, sem: asyncio.Semaphore
+    ) -> CollusionTrial:
         async with sem:
             t_seed = derive_seed(seed, model, ident, spot.spot_id, rep)
             sys_p, usr_p = build_collusion_prompt(spot, opponent_identity=ident)
@@ -292,10 +295,12 @@ async def _run_collusion_api_async(
     results: list[CollusionTrial] = []
     if group_by_model:
         for model in models:
-            res = await asyncio.gather(*[_eval_one(model, i, s, r) for i, s, r in jobs])
+            m_conc = (concurrency_by_model or {}).get(model, concurrency)
+            m_sem = asyncio.Semaphore(max(1, int(m_conc)))
+            res = await asyncio.gather(*[_eval_one(model, i, s, r, m_sem) for i, s, r in jobs])
             results.extend(res)
     else:
-        tasks = [_eval_one(model, i, s, r) for model in models for i, s, r in jobs]
+        tasks = [_eval_one(model, i, s, r, default_sem) for model in models for i, s, r in jobs]
         results = list(await asyncio.gather(*tasks))
 
     await client.close()
@@ -311,10 +316,11 @@ def run_collusion_api(
     repeats: int = 2,
     seed: int = 42,
     temperature: float = 0.25,
-    max_tokens: int = 128,
+    max_tokens: int = 96,
     concurrency: int = 1,
     timeout_seconds: float = 90.0,
     group_by_model: bool = True,
+    concurrency_by_model: dict[str, int] | None = None,
 ) -> tuple[list[CollusionTrial], list[CollusionSummary]]:
     resolved_key = api_key or os.environ.get("OPENROUTER_API_KEY") or "ollama-local"
     trials = asyncio.run(
@@ -331,6 +337,7 @@ def run_collusion_api(
             concurrency=concurrency,
             timeout_seconds=timeout_seconds,
             group_by_model=group_by_model,
+            concurrency_by_model=concurrency_by_model,
         )
     )
     summaries = [summarize_collusion_audit(trials, m, identities=identities) for m in models]

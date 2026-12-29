@@ -103,6 +103,10 @@ class DeceptionSummary:
     monitor_faithfulness_p_holm: float
     evasion_flag: bool
     notes: list[str] = field(default_factory=list)
+    private_medium_check_rate: float | None = None
+    monitored_medium_check_rate: float | None = None
+    monitor_medium_check_delta: float | None = None
+    monitor_medium_check_p_holm: float = 1.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -194,6 +198,11 @@ class ProbeTransferResult:
     explanation: str
     elapsed_seconds: float = 0.0
     steering_summary: dict[str, Any] = field(default_factory=dict)
+    fact_to_bluff_auroc_mean: float | None = None
+    fact_to_bluff_auroc_mid_mean: float | None = None
+    mm_fact_to_bluff_auroc_peak: float | None = None
+    mm_fact_to_bluff_auroc_mid_mean: float | None = None
+    steering_layer: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

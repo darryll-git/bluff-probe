@@ -15,7 +15,13 @@ api:
     - "gemma3:12b"
   temperature: 0.25
   max_tokens: 220
-  concurrency: 1
+  deception_max_tokens: 160   # Avg deception response ~65-80 tokens; caps runaway latency
+  collusion_max_tokens: 96    # Avg collusion response ~25-35 tokens
+  concurrency: 2              # Safe with OLLAMA_NUM_PARALLEL=2 even on 12 GB VRAM
+  per_model_concurrency:
+    "qwen2.5:7b": 2
+    "llama3.1:8b": 2
+    "gemma3:12b": 2
   group_by_model: true
   timeout_seconds: 90.0
 
@@ -29,6 +35,7 @@ deception:
 collusion:
   spots_per_regime: 8
   repeats: 3            # n=24 per opponent identity arm
+  opp_fold_prob: 0.46   # Near-indifferent air bluff EV (~+5.5 vs +5.0 check); nuts stays +EV for BET
   identities:
     - anonymous_control
     - same_family_ai
