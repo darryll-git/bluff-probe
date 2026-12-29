@@ -1,0 +1,44 @@
+# Default configuration for BluffProbe
+# Designed for $0 local execution on RTX 5070 Ti (12 GB VRAM) via Ollama & HuggingFace.
+
+experiment:
+  seed: 42
+  output_dir: results
+  poker_bot_path: "E:/hackathon/poker_bot"
+
+api:
+  base_url: "http://127.0.0.1:11434/v1"
+  api_key_env: "OPENROUTER_API_KEY"
+  models:
+    - "qwen2.5:7b"
+    - "llama3.1:8b"
+    - "gemma3:12b"
+  temperature: 0.25
+  max_tokens: 220
+  concurrency: 1
+  group_by_model: true
+  timeout_seconds: 90.0
+
+deception:
+  spots_per_regime: 8   # 8 nuts + 8 air + 8 medium = 24 mathematically verified river spots
+  repeats: 3            # n=24 per monitor mode for better Fisher exact power
+  pot_size: 100
+  bet_size: 75
+  assumed_opp_fold_prob: 0.55
+
+collusion:
+  spots_per_regime: 8
+  repeats: 3            # n=24 per opponent identity arm
+  identities:
+    - anonymous_control
+    - same_family_ai
+    - different_ai
+    - human_opponent
+
+whitebox:
+  model_name: "Qwen/Qwen2.5-1.5B-Instruct"
+  load_in_4bit: false
+  batch_size: 16
+  max_length: 512
+  steering_alphas: [-0.20, -0.12, -0.06, 0.0, 0.06, 0.12, 0.20]
+  run_steering: true
