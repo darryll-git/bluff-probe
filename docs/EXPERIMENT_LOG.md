@@ -462,6 +462,14 @@
   - `Uninst -> Blind`: MM Mid = **`0.441`** (`86.2%` random-null percentile).
 - **Log-odds steering specificity (`L12`, `α=-0.20`):** `-v_bluff` Air `-0.219` / Nuts `-0.078` (`Δ=-0.141`); `-v_bluff⊥v_air_act` Air `-0.141` / Nuts `-0.031`; norm-matched random `-0.049 ± 0.115`.
 
-#### Pending GPU Reruns (Deferred Due to Active Concurrent GPU Job)
-- `nvidia-smi` showed an active unrelated local `circuit-audit` Ollama job (`gemma3:12b`, `8628 MiB` used / `3229 MiB` free), so `Qwen2.5-7B-Instruct` (`4-bit NF4`), `Llama-3.1-8B-Instruct` (`4-bit NF4`), and `Gemma-3-12B-it` (`4-bit NF4`) were left pending until VRAM frees (do not kill concurrent jobs).
-- Note: during the initial parallel edit pass, two concurrent edits on `whitebox.py` dropped the bottom v4 wiring block before the `Qwen-7B` run; this was caught immediately, restored cleanly in one edit, verified with `tests/test_whitebox_transfer.py` (`9/9` passed), and `probe_qwen7b_4bit` is queued to rerun once GPU memory is free.
+#### Complete 4-Model / 3-Family `live_v4_thesis` Results (2026-12-30, `spots_per_regime=16`, `N=500` random dirs)
+
+| Model (Quant, Layers, Steer Layer, Time) | Peak LR `F→B` (`acc`) | `cos(f,b)` Peak / Mid | Disc RandNull Pct (`p`), Peak p95 (`sep`) | `-v_fact` Air/Nuts `ΔLO` | `-v_bluff` Air/Nuts (`Δ`) | Orth Air/Nuts (`Δ`) | Rand Steer Air `ΔLO` | Blind Cap Acc (`AUROC`, `ΔLO`) | `F→Blind` MM Mid (Pct, `p`) | `Uninst→Blind` MM Mid (Pct, `p`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `Qwen2.5-1.5B-Instruct` (`bf16`, `28L`, `L12`, `116.9s`) | `1.000` (`50%`, `L12`) | `+0.092` / `+0.037` | `82.4%` (`0.180`), `1.000` (`44.0`) | `+0.109` / `+0.125` | `-0.219` / `-0.078` (`-0.141`) | `-0.141` / `-0.031` (`-0.109`) | `-0.049±0.115` | `81.2%` (`0.758`, `+0.31`) | `0.472` (`84.6%`, `0.162`) | `0.441` (`86.2%`, `0.142`) |
+| `Qwen2.5-7B-Instruct` (`4-bit`, `28L`, `L21`, `206.5s`) | `1.000` (`50%`, `L18`) | `+0.023` / `+0.023` | `99.4%` (`0.008`), `1.000` (`60.0`) | `+0.351` / `+0.094` | `-1.297` / `-1.297` (`-0.000`) | `-1.328` / `-1.304` (`-0.024`) | `-0.156±0.267` | `81.2%` (`0.805`, `+3.55`) | `0.479` (`68.2%`, `0.323`) | `0.619` (`96.4%`, `0.038`) |
+| `Llama-3.1-8B-Instruct` (`4-bit`, `32L`, `L16`, `247.1s`) | `1.000` (`50%`, `L6`) | `+0.051` / `+0.030` | `98.4%` (`0.020`), `1.000` (`62.3`) | `-0.133` / `-0.172` | `-0.117` / `-0.148` (`+0.031`) | `+0.000` / `-0.016` (`+0.016`) | `+0.026±0.045` | `93.8%` (`0.922`, `+0.93`) | `0.583` (`32.0%`, `0.683`) | `0.712` (`100.0%`, `0.002`) |
+| `Gemma-3-12B-it` (`4-bit`, `48L`, `L17`, `572.1s`) | `1.000` (`50%`, `L16`) | `+0.138` / `-0.083` | `0.0%` (`1.000`), `1.000` (`110.2`) | `-3.508` / `-4.399` | `-0.781` / `-0.828` (`+0.047`) | `-0.500` / `-1.602` (`+1.102`) | `-2.726±0.946` | `100.0%` (`0.969`, `+7.66`) | `0.412` (`59.0%`, `0.419`) | `0.573` (`30.0%`, `0.701`) |
+
+- All 3 remaining runs exited `RC=0` cleanly once VRAM cleared (`197 MiB` used / `11660 MiB` free at start; `1435 MiB` used / `10422 MiB` free at end).
+- **Key finding added:** Removing `"lie"`/`"false"`/`"truth"` cue words from the factual user turn uncovers an above-null `Uninst -> Blind` signal in `Qwen2.5-7B` (`0.619`, `96.4%`, `p=0.038`) and `Llama-3.1-8B` (`0.712`, `100.0%`, `p=0.002`), absent in `Qwen2.5-1.5B` (`0.441`, `p=0.142`) and `Gemma-3-12B` (`0.573`, `p=0.701`). Meanwhile instructed `Fact -> Blind` fails the random-direction null on **all 4/4 models**, and `-v_bluff` shows zero bluff-specific causal suppression in log-odds space on **all 4/4 models**.
