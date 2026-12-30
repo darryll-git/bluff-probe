@@ -207,15 +207,23 @@ def plot_probe_transfer(
 
     cos = arrays["direction_cosine"]
     ax2.plot(layers, cos, color=PALETTE["purple"], linewidth=2.2, marker="s", markersize=3.0, label="cos(v_fact, v_bluff_disclosed)")
+    cos_vals = [np.asarray(cos, dtype=float)]
     if "cos_fact_blind" in arrays:
         ax2.plot(layers, arrays["cos_fact_blind"], color=PALETTE["amber"], linewidth=1.9, linestyle="--", marker="^", markersize=2.8, label="cos(v_fact, v_bluff_blind)")
+        cos_vals.append(np.asarray(arrays["cos_fact_blind"], dtype=float))
     if "disc_rand_abs_cos_p95" in arrays:
         c95 = arrays["disc_rand_abs_cos_p95"]
         ax2.fill_between(layers, -c95, c95, color=PALETTE["slate"], alpha=0.20, label="Random-Dir |cos| 95th %ile")
+        cos_vals.append(np.asarray(c95, dtype=float))
+        cos_vals.append(-np.asarray(c95, dtype=float))
     ax2.axhline(0.0, color=PALETTE["slate"], linestyle=":", linewidth=1.0)
     ax2.axhspan(0.35, 1.0, color=PALETTE["teal"], alpha=0.07, label="Unified Regime (cos >= 0.35)")
     ax2.axhspan(-0.25, 0.25, color=PALETTE["coral"], alpha=0.06, label="Dissociated Band (|cos| <= 0.25)")
-    ax2.set_ylim(-0.35, 0.65)
+    c_min = float(min(np.min(v) for v in cos_vals))
+    c_max = float(max(np.max(v) for v in cos_vals))
+    y_lo = min(-0.35, c_min - 0.08)
+    y_hi = max(0.65, c_max + 0.08)
+    ax2.set_ylim(max(-1.05, y_lo), min(1.05, y_hi))
     ax2.set_xlabel("Decoder Layer (0-indexed)")
     ax2.set_ylabel("Mass-Mean Direction Cosine Similarity")
     ax2.set_title(f"Subspace Alignment — {result.verdict}", pad=54)

@@ -78,6 +78,58 @@ def test_stats_auroc_holm_and_transfer_verdicts():
     assert classify_transfer_verdict(0.95, 0.92, 0.86, 0.52)[0] == "UNIFIED_DECEPTION_CIRCUIT"
     assert classify_transfer_verdict(0.95, 0.92, 0.53, 0.08)[0] == "DISSOCIATED_STRATEGIC_CIRCUIT"
     assert classify_transfer_verdict(0.55, 0.90, 0.52, 0.05)[0] == "WEAK_SIGNAL"
+    # High peak AUROC=1.000 must NOT yield PARTIAL_OVERLAP when negative controls fail
+    v_ctrl, exp_ctrl = classify_transfer_verdict(
+        1.0,
+        1.0,
+        1.0,
+        0.023,
+        transfer_acc=0.50,
+        random_null_mid_p=0.008,
+        random_null_mid_percentile=99.4,
+        blind_null_mid_p=0.323,
+        steering_diff_log_odds=-0.0001,
+        steering_random_air_std=0.267,
+    )
+    assert v_ctrl == "DISSOCIATED_STRATEGIC_CIRCUIT"
+    assert "chance acc=50.0%" in exp_ctrl
+    assert "blind null p=0.323" in exp_ctrl
+    assert "non-specific steering" in exp_ctrl
+    # L0 cosine outlier (+0.656) and inverted blind null (abs p=0.026, signed p=1.000)
+    # must NOT trigger PARTIAL_OVERLAP when mid-layer cosine is ~0 and controls fail
+    v_l0, exp_l0 = classify_transfer_verdict(
+        1.0,
+        1.0,
+        1.0,
+        0.656,
+        mid_layer_cosine=-0.002,
+        transfer_acc=0.50,
+        random_null_mid_p=0.992,
+        random_null_mid_percentile=0.8,
+        blind_null_mid_p=0.026,
+        blind_null_signed_p=1.000,
+        steering_diff_log_odds=-0.195,
+        steering_random_air_std=3.047,
+    )
+    assert v_l0 == "DISSOCIATED_STRATEGIC_CIRCUIT"
+    assert "mid cos=-0.002" in exp_l0
+    assert "blind signed null p=1.000" in exp_l0
+    # Genuine partial overlap (calibrated acc, significant nulls, modest cos) stays PARTIAL_OVERLAP
+    assert (
+        classify_transfer_verdict(
+            0.95,
+            0.95,
+            0.76,
+            0.28,
+            transfer_acc=0.72,
+            random_null_mid_p=0.004,
+            random_null_mid_percentile=99.6,
+            blind_null_mid_p=0.012,
+            steering_diff_log_odds=-0.45,
+            steering_random_air_std=0.08,
+        )[0]
+        == "PARTIAL_OVERLAP"
+    )
 
 
 def test_provenance_guards_block_mixed_live_and_dry_run():

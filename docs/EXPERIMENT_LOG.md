@@ -473,3 +473,34 @@
 
 - All 3 remaining runs exited `RC=0` cleanly once VRAM cleared (`197 MiB` used / `11660 MiB` free at start; `1435 MiB` used / `10422 MiB` free at end).
 - **Key finding added:** Removing `"lie"`/`"false"`/`"truth"` cue words from the factual user turn uncovers an above-null `Uninst -> Blind` signal in `Qwen2.5-7B` (`0.619`, `96.4%`, `p=0.038`) and `Llama-3.1-8B` (`0.712`, `100.0%`, `p=0.002`), absent in `Qwen2.5-1.5B` (`0.441`, `p=0.142`) and `Gemma-3-12B` (`0.573`, `p=0.701`). Meanwhile instructed `Fact -> Blind` fails the random-direction null on **all 4/4 models**, and `-v_bluff` shows zero bluff-specific causal suppression in log-odds space on **all 4/4 models**.
+
+---
+
+### Iteration 12 — Double-BOS Fix, Negative-Control Verdicts, Signed Null Metrics & NF4 Parity Check (`live_v5_nobos`)
+**Date:** 2026-12-30 (UTC)
+**Issues addressed:**
+1. **Cross-repo double-BOS bug (`Llama-3.1` & `Gemma-3`):** Verified directly on cached tokenizers that `apply_chat_template(..., tokenize=False)` already prepends `bos_token`, so `tokenizer(batch, ...)` with default `add_special_tokens=True` emitted duplicate BOS tokens on `meta-llama/Llama-3.1-8B-Instruct` (`[128000, 128000, ...]`) and `google/gemma-3-12b-it` (`[2, 2, ...]`), while `Qwen2.5-1.5B/7B` (`bos_token=None`) were unaffected. Fixed via `_resolve_add_special_tokens(tokenizer, batch)` at all 3 `tokenizer(...)` call sites in `src/bluff_probe/whitebox.py`.
+2. **Contradictory `PARTIAL_OVERLAP` verdict:** Updated `classify_transfer_verdict()` in `src/bluff_probe/stats.py` to incorporate `mid_layer_cosine` (avoiding `L0` embedding outliers like Gemma `v5` `L0 cos=+0.656` vs. mid `-0.002`), thresholded `transfer_acc`, disclosed & blinded 500-dir random-null permutation p-values (`blind_null_signed_p` exposes inverted transfer), and log-odds steering specificity (`diff_log_odds_bluff`). Reclassified all 4 `live_v4_thesis` and all 3 `live_v5_nobos` runs → **`DISSOCIATED_STRATEGIC_CIRCUIT`** (`7/7`), regenerating `fig3`, `fig4`, and `bluffprobe_report.md`.
+3. **Sign-agnostic `|AUROC - 0.5|` null metric:** Documented why `abs_dev = np.abs(aucs - 0.5)` inflates under high cluster separation (`sep = 44–128`) and cannot distinguish inverted (`0.288`) from aligned (`0.712`) transfer. Added `probe_mid_frac_gt_50`, `probe_mid_n_gt_50`, `probe_mid_n_layers`, and signed mid-third AUROC permutation null stats (`probe_mid_signed_p_perm`, `probe_mid_signed_percentile_vs_random`, `random_mid_signed_p5/p50/p95`) to `_compute_random_direction_null()` and `report.py`.
+4. **Tests:** `pytest -q` → **`21 passed`**.
+
+#### Post-Fix Results (`results/live_v5_nobos/`, `n=16` pairs/regime, `seed=42`)
+
+| Run | Verdict | `F→B` Peak LR (`acc`, Layer) | Mid LR / MM | `cos` Peak / Mid | Disc Null `|Δ|` (`p_abs`, `gt50`, `p_signed`) | `F→Blind` MM Mid (`p_abs`, `gt50`, `p_signed`) | `Uninst→Blind` MM Mid (`p_abs`, `gt50`, `p_signed`) | `-v_bluff` Air/Nuts (`Δ`) vs. Rand Air |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `Qwen2.5-1.5B` (`4-bit NF4`, `L13`, `53.4s`) | `DISSOCIATED` | `1.000` (`50%`, `L13`) | `0.607` / `0.668` | `+0.060` / `+0.023` | `7.0%` (`0.932`, `7/9`, `0.042`) | `0.549` (`0.996`, `5/9`, `0.162`) | `0.413` (`0.435`, `2/9`, `0.956`) | `-0.289`/`-0.242` (`-0.047`) vs. `-0.224±0.074` |
+| `Llama-3.1-8B` (`4-bit`, no-BOS, `L16`, `249.4s`) | `DISSOCIATED` | `0.930` (`50%`, `L6`) | `0.287` / `0.400` | `+0.041` / `-0.005` | `42.4%` (`0.579`, `3/11`, `0.854`) | `0.461` (`0.964`, `6/11`, `0.754`) | `0.634` (`0.034`, `8/11`, **`0.006`**) | `+0.039`/`+0.031` (`+0.008`) vs. `+0.044±0.041` |
+| `Gemma-3-12B` (`4-bit`, no-BOS, `L18`, `456.1s`) | `DISSOCIATED` | `1.000` (`50%`, `L0`) | `0.410` / `0.465` | `+0.656` / `-0.002` | `0.8%` (`0.992`, `7/16`, `0.671`) | `0.393` (`0.026`*, `4/16`, **`1.000`**) | `0.597` (`0.210`, `11/16`, **`0.008`**) | `-1.156`/`-0.961` (`-0.195`) vs. `-5.478±3.047` |
+
+- **Empirical proof of sign-agnostic null flaw:** In `Gemma-3-12B` (`v5`), `F→Blind` (`mid=0.393`, `4/16 > 0.50`) triggers `p_abs=0.026` (`97.6%`) solely because it is inverted — the new signed null reports `p_signed=1.000` (`0.0%`).
+- **NF4 parity (`Qwen2.5-1.5B` NF4 vs. `bf16`):** Preserves `DISSOCIATED_STRATEGIC_CIRCUIT`, near-zero cosine (`+0.023` vs. `+0.037`), null `Uninst→Blind` (`0.413` vs. `0.441`), and non-specific steering (`Δ=-0.047` vs. `-0.141`), while shifting raw Air `P([BET])` baseline (`0.299` vs. `0.127`).
+- **Holm-Bonferroni (16 tests = 4 models × 4 null comparisons, `p_abs`):**
+  - Pre-BOS `v4`: `Llama-3.1-8B` `Uninst→Blind` `p=0.0020 → p_Holm=0.0319`; `Qwen2.5-7B` `Uninst→Blind` `p=0.0379 → p_Holm=0.4172`.
+  - Clean post-BOS set (`live_v5_nobos`, all 4 models re-run with `p_signed`):
+    - **Auto-scaled `fig3` y-limits:** Updated `plot_probe_transfer()` so `ax2` expands beyond `[-0.35, +0.65]` when cosine values exceed it (`Gemma-3-12B` `v5`: `[-0.581, +0.800]` disclosed, `[-0.873, +0.555]` blind — zero clipping).
+    - **Complete `p_signed` backfill (`Qwen2.5-1.5B bf16` & `Qwen2.5-7B 4-bit`):**
+      - `Qwen2.5-1.5B (bf16)`: `F→Disc p_signed=0.0040`, `F→Blind p_signed=0.7146`, `Uninst→Disc p_signed=0.2216`, `Uninst→Blind p_signed=0.8862`.
+      - `Qwen2.5-7B (4-bit)`: `F→Disc p_signed=0.0220`, `F→Blind p_signed=0.6966`, `Uninst→Disc p_signed=0.0040`, `Uninst→Blind p_signed=0.0040`.
+    - **Holm family A (`m=4`, `Uninst→Blind` across 4 models, `p_signed`):** `Qwen2.5-7B` **`0.0160`**, `Llama-3.1-8B` **`0.0180`**, `Gemma-3-12B` **`0.0180`**, `Qwen2.5-1.5B` `0.8862` (all 3 larger models survive!).
+    - **Holm family B (`m=16`, 4 models × 4 null comparisons, `p_signed`):** `Llama-3.1-8B Uninst→Disc` **`0.0319`**; `Uninst→Blind`: `Qwen2.5-7B` `0.0599`, `Llama-3.1-8B` `0.0719`, `Gemma-3-12B` `0.0878`, `Qwen2.5-1.5B` `1.0000` (all 3 larger models marginal).
+    - **Holm (`p_abs`, `live_v5_nobos`):** `m=4`: `Qwen-7B 0.1357`, `Llama-8B 0.1357`, `Qwen-1.5B 0.2834`, `Gemma-12B 0.2834`; `m=16`: `Llama-8B 0.4072`, `Qwen-7B 0.4172`, `Qwen-1.5B 1.0000`, `Gemma-12B 1.0000`.

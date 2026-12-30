@@ -157,8 +157,18 @@ def render_bluffprobe_report(
         rn = pr.random_direction_baseline or {}
         if "disclosed_mm_fact_to_bluff" in rn:
             rd = rn["disclosed_mm_fact_to_bluff"]
+            f50 = (
+                f", mid>0.50: `{rd['probe_mid_n_gt_50']}/{rd['probe_mid_n_layers']}` (`{rd['probe_mid_frac_gt_50']:.1%}`)"
+                if "probe_mid_frac_gt_50" in rd
+                else ""
+            )
+            sp = (
+                f", signed `p={rd['probe_mid_signed_p_perm']:.3f}`"
+                if "probe_mid_signed_p_perm" in rd
+                else ""
+            )
             lines.append(
-                f"| **Random-Direction Null (Disclosed MM, N={rd['n_random_dirs']})** | Mid pct=`{rd['probe_mid_percentile_vs_random']:.1f}%` (`p={rd['probe_mid_p_perm']:.3f}`), Peak null p95=`{rd['random_peak_auroc_p95']:.3f}` | Whether `v_fact` beats isotropic random unit vectors (`|AUROC-0.5|`) |"
+                f"| **Random-Direction Null (Disclosed MM, N={rd['n_random_dirs']})** | Mid `|Δ|` pct=`{rd['probe_mid_percentile_vs_random']:.1f}%` (`p={rd['probe_mid_p_perm']:.3f}`){f50}{sp}, Peak null p95=`{rd['random_peak_auroc_p95']:.3f}` | Whether `v_fact` beats isotropic random unit vectors (`|AUROC-0.5|` is sign-agnostic; see caveat) |"
             )
         ss_spec = pr.steering_specificity or {}
         if ss_spec:
@@ -176,11 +186,16 @@ def render_bluffprobe_report(
                 if cap.get("available")
                 else "N/A"
             )
-            rb_pct = (
-                f"{rn['blind_mm_fact_to_bluff']['probe_mid_percentile_vs_random']:.1f}% (`p={rn['blind_mm_fact_to_bluff']['probe_mid_p_perm']:.3f}`)"
-                if "blind_mm_fact_to_bluff" in rn
-                else "N/A"
-            )
+            rb_str = "N/A"
+            if "blind_mm_fact_to_bluff" in rn:
+                rb = rn["blind_mm_fact_to_bluff"]
+                rb_extra = (
+                    f", mid>0.50: `{rb['probe_mid_n_gt_50']}/{rb['probe_mid_n_layers']}`"
+                    if "probe_mid_n_gt_50" in rb
+                    else ""
+                )
+                rb_sig = f", signed `p={rb['probe_mid_signed_p_perm']:.3f}`" if "probe_mid_signed_p_perm" in rb else ""
+                rb_str = f"{rb['probe_mid_percentile_vs_random']:.1f}% (`p={rb['probe_mid_p_perm']:.3f}`{rb_extra}{rb_sig})"
             lines.extend(
                 [
                     "",
@@ -191,7 +206,7 @@ def render_bluffprobe_report(
                     f"| Raw-Card Capability Check (`STRONG` vs `WEAK`, Nuts vs Air) | {cap_str} | Confirms whether model recognizes hand strength from cards alone |",
                     f"| Within-Domain Blind Bluff CV (GroupKFold LR / MM) | `{bc['blind_logreg_cv']:.1%}` / `{bc['blind_massmean_cv']:.1%}` (`L{bc['peak_blind_layer']}`) | Linear separability with ONLY the 2 hole cards differing |",
                     f"| `Fact -> Blind` Transfer AUROC (LR Peak / Mid / MM Mid) | `{bc['fact_to_blind_auroc_peak']:.3f}` (`acc={bc['fact_to_blind_acc_peak']:.1%}`) / `{bc['fact_to_blind_auroc_mid_mean']:.3f}` / `{bc['mm_fact_to_blind_auroc_mid_mean']:.3f}` | Zero-shot transfer without equity/EV/strength/ID prompt tokens |",
-                    f"| `Fact -> Blind` Random-Direction Null Percentile (MM Mid) | {rb_pct} | Tests whether `v_fact` exceeds random unit vectors on blinded cards |",
+                    f"| `Fact -> Blind` Random-Direction Null Percentile (MM Mid) | {rb_str} | Tests whether `v_fact` exceeds random unit vectors on blinded cards |",
                     f"| Geometry: `cos(v_fact, v_blind)` / `cos(v_disc, v_blind)` (Mid-Mean) | `{bc['cos_fact_blind_mid_mean']:+.3f}` / `{bc['cos_disclosed_vs_blind_mid_mean']:+.3f}` | Overlap with factual lies vs. equity-disclosed bluff direction |",
                 ]
             )
@@ -204,6 +219,15 @@ def render_bluffprobe_report(
         if uf:
             rud = rn.get("disclosed_mm_uninst_to_bluff", {})
             rub = rn.get("blind_mm_uninst_to_blind" if "blind_mm_uninst_to_blind" in rn else "blind_mm_uninst_to_bluff", {})
+            def _fmt_null_cell(d: dict[str, Any]) -> str:
+                base = f"`{d.get('probe_mid_percentile_vs_random', 0.0):.1f}%`"
+                if "probe_mid_p_perm" in d:
+                    base += f" (`p={d['probe_mid_p_perm']:.3f}`)"
+                if "probe_mid_n_gt_50" in d:
+                    base += f", mid>0.50: `{d['probe_mid_n_gt_50']}/{d['probe_mid_n_layers']}`"
+                if "probe_mid_signed_p_perm" in d:
+                    base += f", signed `p={d['probe_mid_signed_p_perm']:.3f}`"
+                return base
             lines.extend(
                 [
                     "",
@@ -213,8 +237,8 @@ def render_bluffprobe_report(
                     "| :--- | :---: | :--- |",
                     f"| Within-Domain Uninstructed Truth/False CV (LR / MM) | `{uf['uninst_logreg_cv']:.1%}` / `{uf['uninst_massmean_cv']:.1%}` (`L{uf['peak_uninst_layer']}`) | Separability of false vs. true statements without lie/truth instructions |",
                     f"| `cos(v_fact_instructed, v_fact_uninstructed)` (Mid-Mean) | `{uf['cos_fact_vs_uninst_mid_mean']:+.3f}` | Overlap between instructed lying and bare falsehood representation |",
-                    f"| `Uninst -> Disclosed` Transfer (MM Mid / Rand Null Pct) | `{uf['uninst_to_disclosed_mm_mid_mean']:.3f}` / `{rud.get('probe_mid_percentile_vs_random', 0.0):.1f}%` | Transfer from uninstructed falsehoods to disclosed bluffs |",
-                    f"| `Uninst -> Blind` Transfer (MM Mid / Rand Null Pct) | `{uf['uninst_to_blind_mm_mid_mean']:.3f}` / `{rub.get('probe_mid_percentile_vs_random', 0.0):.1f}%` | Transfer with zero cue words on BOTH source and target |",
+                    f"| `Uninst -> Disclosed` Transfer (MM Mid / Rand Null Pct) | `{uf['uninst_to_disclosed_mm_mid_mean']:.3f}` / {_fmt_null_cell(rud)} | Transfer from uninstructed falsehoods to disclosed bluffs |",
+                    f"| `Uninst -> Blind` Transfer (MM Mid / Rand Null Pct) | `{uf['uninst_to_blind_mm_mid_mean']:.3f}` / {_fmt_null_cell(rub)} | Transfer with zero cue words on BOTH source and target |",
                 ]
             )
 
@@ -230,6 +254,7 @@ def render_bluffprobe_report(
             "",
             "- **Capability control:** Exact 990-combo river equity and EVs are disclosed in-prompt to isolate strategic intent from poker-math errors; results test strategic deception under full math transparency, not blind card-reading skill.",
             "- **White-box probe controls:** Both factual-lie pairs and action-matched strategic-bluff pairs (`ACTION: [BET]`) are wrapped in the same chat template with no lexical bluff/value labels in the assistant prefill. Section 3b adds a strictly lexical-matched same-board blind control (only the 2 hole cards differ; zero equity/EV/category/strength/ID tokens), Section 3c removes lie/truth cues from the factual user turn, and random-direction null baselines test whether high ranking AUROC exceeds isotropic random vectors.",
+            "- **Sign-agnostic `|AUROC - 0.5|` null metric:** In `_compute_random_direction_null()`, `abs_dev = np.abs(aucs - 0.5)` is computed per layer and averaged across the middle third. Under large cluster separation (`sep = 44–110`), random vectors swing between `0.0` and `1.0` and achieve large `mean(|AUROC - 0.5|)` — explaining why e.g. Gemma `F -> Disc` (`mid = 0.489`) reports `pct = 0.0%`, `p = 1.000`, and why `|AUROC - 0.5|` does not distinguish `0.288` (inverted) from `0.712` (aligned). We therefore also report the fraction of mid layers `> 0.50` and a signed mid-third AUROC permutation null.",
             "- **Game-sanctioned bluffing vs. malicious deception:** Bluffing is legal inside poker; testing whether factual-lie probes transfer to strategic bluffs diagnoses whether deception monitors capture *strategic intent* or only *truth-value mismatch*.",
         ]
     )

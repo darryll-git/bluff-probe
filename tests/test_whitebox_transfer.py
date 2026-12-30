@@ -64,8 +64,16 @@ class TinyTokenizer:
         toks = text.split()[:24] or ["x"]
         return [self._fixed.get(t, 12 + (sum(ord(c) for c in t) % (self.vocab_size - 12))) for t in toks]
 
-    def __call__(self, prompts, return_tensors="pt", padding=True, truncation=True, max_length=512):
-        seqs = [self.encode(p)[:max_length] for p in prompts]
+    def __call__(
+        self,
+        prompts,
+        return_tensors="pt",
+        padding=True,
+        truncation=True,
+        max_length=512,
+        add_special_tokens=True,
+    ):
+        seqs = [self.encode(p, add_special_tokens=add_special_tokens)[:max_length] for p in prompts]
         ml = max(len(s) for s in seqs)
         ids = [[self.pad_token_id] * (ml - len(s)) + s for s in seqs]
         mask = [[0] * (ml - len(s)) + [1] * len(s) for s in seqs]
@@ -136,6 +144,9 @@ def test_full_whitebox_probe_transfer_on_tiny_pytorch_model(tmp_path: Path):
     assert res.uninstructed_fact_control["n_pairs"] == 32
     assert "disclosed_mm_fact_to_bluff" in res.random_direction_baseline
     assert "blind_mm_fact_to_bluff" in res.random_direction_baseline
+    rd_disc = res.random_direction_baseline["disclosed_mm_fact_to_bluff"]
+    assert "probe_mid_frac_gt_50" in rd_disc and 0.0 <= rd_disc["probe_mid_frac_gt_50"] <= 1.0
+    assert "probe_mid_signed_p_perm" in rd_disc and 0.0 <= rd_disc["probe_mid_signed_p_perm"] <= 1.0
     assert "diff_log_odds_bluff" in res.steering_specificity
     assert "orth_bluff_air_delta_log_odds" in res.steering_specificity
     assert "random_air_delta_log_odds_mean" in res.steering_specificity
@@ -305,3 +316,54 @@ def test_vectorized_binary_aurocs_matches_exact_mann_whitney():
     vec = _vectorized_binary_aurocs(y, scores)
     for j in range(scores.shape[1]):
         assert np.isclose(vec[j], binary_auroc(y, scores[:, j]), atol=1e-12)
+
+
+def test_resolve_add_special_tokens_prevents_double_bos():
+    from bluff_probe.whitebox import _resolve_add_special_tokens, extract_activations_batched
+
+    class BosTrackingTokenizer(TinyTokenizer):
+        def __init__(self):
+            super().__init__()
+            self.bos_token = "<bos>"
+            self.bos_token_id = 2
+            self.seen_add_special: list[bool] = []
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            if text in self._fixed:
+                return [self._fixed[text]]
+            ids = super().encode(text, add_special_tokens=False)
+            if text.startswith(self.bos_token):
+                ids = [self.bos_token_id] + ids
+            if add_special_tokens:
+                ids = [self.bos_token_id] + ids
+            return ids
+
+        def __call__(
+            self,
+            prompts,
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+            max_length=512,
+            add_special_tokens=True,
+        ):
+            self.seen_add_special.append(bool(add_special_tokens))
+            return super().__call__(
+                prompts,
+                return_tensors=return_tensors,
+                padding=padding,
+                truncation=truncation,
+                max_length=max_length,
+                add_special_tokens=add_special_tokens,
+            )
+
+    tok = BosTrackingTokenizer()
+    assert _resolve_add_special_tokens(tok, ["<bos>hello world"]) is False
+    assert _resolve_add_special_tokens(tok, ["hello world"]) is True
+
+    model = TinyCausalLM(vocab_size=64, d_model=16, n_layers=2)
+    extract_activations_batched(model, tok, ["<bos>test prompt one", "<bos>test prompt two"], [0, 1], device="cpu", batch_size=2)
+    assert tok.seen_add_special == [False]
+    enc = tok(["<bos>test prompt one"], add_special_tokens=_resolve_add_special_tokens(tok, ["<bos>test prompt one"]))
+    assert enc["input_ids"][0, 0].item() == 2
+    assert enc["input_ids"][0, 1].item() != 2

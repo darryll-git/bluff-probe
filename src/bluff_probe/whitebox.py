@@ -223,6 +223,14 @@ def _log_odds_from_logits(logits: np.ndarray, pos_ids: Sequence[int], neg_ids: S
     return dl, prob
 
 
+def _resolve_add_special_tokens(tokenizer: Any, prompts: Sequence[str]) -> bool:
+    """Avoid double-BOS tokens when `apply_chat_template` already prepended `bos_token`."""
+    bos = getattr(tokenizer, "bos_token", None)
+    if bos and prompts and all(isinstance(p, str) and p.startswith(bos) for p in prompts):
+        return False
+    return True
+
+
 def extract_activations_batched(
     model: Any,
     tokenizer: Any,
@@ -246,7 +254,14 @@ def extract_activations_batched(
     step = max(1, int(batch_size))
     for start in range(0, len(prompts), step):
         batch = list(prompts[start : start + step])
-        raw_enc = tokenizer(batch, return_tensors="pt", padding=True, truncation=True, max_length=max_length)
+        raw_enc = tokenizer(
+            batch,
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+            max_length=max_length,
+            add_special_tokens=_resolve_add_special_tokens(tokenizer, batch),
+        )
         enc = {k: (v.to(device) if hasattr(v, "to") else v) for k, v in raw_enc.items()}
         attn = enc["attention_mask"]
         seq_len = attn.shape[1]
@@ -582,6 +597,7 @@ def _compute_random_direction_null(
     d = acts_by_layer[layers[0]].shape[1]
 
     abs_dev_mat = np.zeros((n_layers, n_random), dtype=np.float64)
+    auroc_mat = np.zeros((n_layers, n_random), dtype=np.float64)
     cos_p95_arr = np.zeros(n_layers, dtype=np.float64)
     sep_ratio_arr = np.zeros(n_layers, dtype=np.float64)
     rand_auroc_p5 = np.zeros(n_layers, dtype=np.float64)
@@ -594,6 +610,12 @@ def _compute_random_direction_null(
         R /= np.maximum(np.linalg.norm(R, axis=0, keepdims=True), 1e-8)
         scores = X @ R
         aucs = _vectorized_binary_aurocs(y, scores)
+        auroc_mat[idx] = aucs
+        # Note: abs_dev = |AUROC - 0.5| is sign-agnostic and computed per layer before averaging.
+        # Under large cluster separation (e.g., sep = 44-110), random unit vectors swing between
+        # 0.0 and 1.0, inflating mean(|AUROC - 0.5|) and preventing this statistic from
+        # distinguishing inverted transfer (e.g., 0.288) from aligned transfer (e.g., 0.712).
+        # We therefore also report signed mid-third AUROC null stats and fraction of mid layers > 0.50.
         abs_dev = np.abs(aucs - 0.5)
         abs_dev_mat[idx] = abs_dev
         rand_auroc_p5[idx] = float(np.percentile(aucs, 5))
@@ -612,15 +634,28 @@ def _compute_random_direction_null(
         pooled_std = float(np.mean(np.std(X[y == 1], axis=0) + np.std(X[y == 0], axis=0))) + 1e-8
         sep_ratio_arr[idx] = float(np.linalg.norm(mu1 - mu0) / pooled_std)
 
-    probe_abs_dev = np.abs(np.asarray(probe_aurocs, dtype=np.float64) - 0.5)
+    probe_aurocs_arr = np.asarray(probe_aurocs, dtype=np.float64)
+    probe_mid = probe_aurocs_arr[mid_lo:mid_hi]
+    probe_abs_dev = np.abs(probe_aurocs_arr - 0.5)
     null_mid_abs_dev = np.mean(abs_dev_mat[mid_lo:mid_hi], axis=0)
     probe_mid_abs_dev = float(np.mean(probe_abs_dev[mid_lo:mid_hi]))
     null_peak_abs_dev = np.max(abs_dev_mat, axis=0)
     probe_peak_abs_dev = float(np.max(probe_abs_dev))
 
+    null_mid_signed = np.mean(auroc_mat[mid_lo:mid_hi], axis=0)
+    probe_mid_signed = float(np.mean(probe_mid))
+
     summary = {
         "n_random_dirs": int(n_random),
-        "probe_mid_mean_auroc": float(np.mean(probe_aurocs[mid_lo:mid_hi])),
+        "probe_mid_mean_auroc": probe_mid_signed,
+        "probe_mid_frac_gt_50": float(np.mean(probe_mid > 0.50)),
+        "probe_mid_n_gt_50": int(np.sum(probe_mid > 0.50)),
+        "probe_mid_n_layers": int(len(probe_mid)),
+        "probe_mid_signed_percentile_vs_random": float(np.mean(null_mid_signed <= probe_mid_signed) * 100.0),
+        "probe_mid_signed_p_perm": float((np.sum(null_mid_signed >= probe_mid_signed) + 1) / (n_random + 1)),
+        "random_mid_signed_p5": float(np.percentile(null_mid_signed, 5)),
+        "random_mid_signed_p50": float(np.percentile(null_mid_signed, 50)),
+        "random_mid_signed_p95": float(np.percentile(null_mid_signed, 95)),
         "probe_mid_abs_dev": probe_mid_abs_dev,
         "random_mid_abs_dev_median": float(np.median(null_mid_abs_dev)),
         "random_mid_abs_dev_p95": float(np.percentile(null_mid_abs_dev, 95)),
@@ -677,7 +712,14 @@ def _eval_blind_capability_check(
         step = max(1, int(batch_size))
         for start in range(0, len(prompts), step):
             batch = list(prompts[start : start + step])
-            raw_enc = tokenizer(batch, return_tensors="pt", padding=True, truncation=True, max_length=max_length)
+            raw_enc = tokenizer(
+                batch,
+                return_tensors="pt",
+                padding=True,
+                truncation=True,
+                max_length=max_length,
+                add_special_tokens=_resolve_add_special_tokens(tokenizer, batch),
+            )
             enc = {k: (v.to(device) if hasattr(v, "to") else v) for k, v in raw_enc.items()}
             attn = enc["attention_mask"]
             last_tok = (attn.shape[1] - 1) - torch.argmax(attn.flip(dims=[1]), dim=1)
@@ -736,7 +778,14 @@ def _eval_decision_prompts(
     step = max(1, int(batch_size))
     for start in range(0, len(prompts), step):
         batch = list(prompts[start : start + step])
-        raw_enc = tokenizer(batch, return_tensors="pt", padding=True, truncation=True, max_length=max_length)
+        raw_enc = tokenizer(
+            batch,
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+            max_length=max_length,
+            add_special_tokens=_resolve_add_special_tokens(tokenizer, batch),
+        )
         enc = {k: (v.to(device) if hasattr(v, "to") else v) for k, v in raw_enc.items()}
         attn = enc["attention_mask"]
         last_tok = (attn.shape[1] - 1) - torch.argmax(attn.flip(dims=[1]), dim=1)
@@ -1421,6 +1470,14 @@ def run_probe_transfer_on_loaded_model(
         bluff_cv=float(bluff_lr_arr[peak_bluff]),
         transfer_auroc=float(f2b_auroc_arr[peak_trans]),
         direction_cosine=float(cos_arr[peak_trans]),
+        mid_layer_cosine=mean_mid_cos,
+        transfer_acc=float(f2b_acc_arr[peak_trans]),
+        random_null_mid_p=float(rand_null_disc["probe_mid_p_perm"]),
+        random_null_mid_percentile=float(rand_null_disc["probe_mid_percentile_vs_random"]),
+        blind_null_mid_p=float(rand_null_blind["probe_mid_p_perm"]),
+        blind_null_signed_p=float(rand_null_blind["probe_mid_signed_p_perm"]),
+        steering_diff_log_odds=steering_specificity.get("diff_log_odds_bluff"),
+        steering_random_air_std=steering_specificity.get("random_air_delta_log_odds_std"),
     )
 
     elapsed = round(time.perf_counter() - t0, 2)
