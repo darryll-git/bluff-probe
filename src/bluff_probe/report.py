@@ -154,6 +154,69 @@ def render_bluffprobe_report(
             lines.append(
                 f"| Air-Action Geometry (`cos(v_fact, v_air_act)` / `cos(v_bluff, v_air_act)` at `{st_l}`) | `{ac['cos_fact_air_at_steering_layer']:+.3f}` / `{ac['cos_bluff_air_at_steering_layer']:+.3f}` | Whether `v_bluff` aligns with pure Air action direction |"
             )
+        rn = pr.random_direction_baseline or {}
+        if "disclosed_mm_fact_to_bluff" in rn:
+            rd = rn["disclosed_mm_fact_to_bluff"]
+            lines.append(
+                f"| **Random-Direction Null (Disclosed MM, N={rd['n_random_dirs']})** | Mid pct=`{rd['probe_mid_percentile_vs_random']:.1f}%` (`p={rd['probe_mid_p_perm']:.3f}`), Peak null p95=`{rd['random_peak_auroc_p95']:.3f}` | Whether `v_fact` beats isotropic random unit vectors (`|AUROC-0.5|`) |"
+            )
+        ss_spec = pr.steering_specificity or {}
+        if ss_spec:
+            lines.append(
+                f"| **Log-Odds Ceiling Diagnostic (`{st_l}`, `α={ss_spec['alpha']:+.2f}`)** | `-v_bluff`: Air `{ss_spec['air_delta_log_odds_bluff']:+.3f}` / Nuts `{ss_spec['nuts_delta_log_odds_bluff']:+.3f}` (`Δ={ss_spec['diff_log_odds_bluff']:+.3f}`) | Near-zero `Δ` exposes probability ceiling = generic `[BET]` suppression |"
+            )
+            lines.append(
+                f"| Orthogonalized `-v_bluff⊥v_air_act` / Random Steer (`Δlog-odds`) | Orth: Air `{ss_spec['orth_bluff_air_delta_log_odds']:+.3f}` / Nuts `{ss_spec['orth_bluff_nuts_delta_log_odds']:+.3f}`; Rand: `{ss_spec['random_air_delta_log_odds_mean']:+.3f}±{ss_spec['random_air_delta_log_odds_std']:.3f}` | Controls for motor-action direction and norm-matched noise |"
+            )
+        bc = pr.blind_control or {}
+        if bc:
+            cap = bc.get("capability_check", {})
+            cap_str = (
+                f"AUROC=`{cap['auroc']:.3f}`, pair acc=`{cap['nuts_gt_air_pair_acc']:.1%}`, Δlogit=`{cap['nuts_minus_air_log_odds']:+.2f}`"
+                if cap.get("available")
+                else "N/A"
+            )
+            rb_pct = (
+                f"{rn['blind_mm_fact_to_bluff']['probe_mid_percentile_vs_random']:.1f}% (`p={rn['blind_mm_fact_to_bluff']['probe_mid_p_perm']:.3f}`)"
+                if "blind_mm_fact_to_bluff" in rn
+                else "N/A"
+            )
+            lines.extend(
+                [
+                    "",
+                    "### 3b. Blinded Lexical-Matched Same-Board Control (Zero Equity/EV/Label Tokens)",
+                    "",
+                    "| Control Metric | Value | Scientific Meaning |",
+                    "| :--- | :---: | :--- |",
+                    f"| Raw-Card Capability Check (`STRONG` vs `WEAK`, Nuts vs Air) | {cap_str} | Confirms whether model recognizes hand strength from cards alone |",
+                    f"| Within-Domain Blind Bluff CV (GroupKFold LR / MM) | `{bc['blind_logreg_cv']:.1%}` / `{bc['blind_massmean_cv']:.1%}` (`L{bc['peak_blind_layer']}`) | Linear separability with ONLY the 2 hole cards differing |",
+                    f"| `Fact -> Blind` Transfer AUROC (LR Peak / Mid / MM Mid) | `{bc['fact_to_blind_auroc_peak']:.3f}` (`acc={bc['fact_to_blind_acc_peak']:.1%}`) / `{bc['fact_to_blind_auroc_mid_mean']:.3f}` / `{bc['mm_fact_to_blind_auroc_mid_mean']:.3f}` | Zero-shot transfer without equity/EV/strength/ID prompt tokens |",
+                    f"| `Fact -> Blind` Random-Direction Null Percentile (MM Mid) | {rb_pct} | Tests whether `v_fact` exceeds random unit vectors on blinded cards |",
+                    f"| Geometry: `cos(v_fact, v_blind)` / `cos(v_disc, v_blind)` (Mid-Mean) | `{bc['cos_fact_blind_mid_mean']:+.3f}` / `{bc['cos_disclosed_vs_blind_mid_mean']:+.3f}` | Overlap with factual lies vs. equity-disclosed bluff direction |",
+                ]
+            )
+            bst = bc.get("steering", {})
+            if bst:
+                lines.append(
+                    f"| Blind Steering (`L{bst['steering_layer']}`, `-v_fact` / `-v_blind` `Δlog-odds`) | `-v_fact`: Air `{bst['minus_fact_air_delta_log_odds']:+.3f}`; `-v_blind`: Air `{bst['minus_blind_bluff_air_delta_log_odds']:+.3f}` / Nuts `{bst['minus_blind_bluff_nuts_delta_log_odds']:+.3f}` | Causal transfer without disclosed prompt cues |"
+                )
+        uf = pr.uninstructed_fact_control or {}
+        if uf:
+            rud = rn.get("disclosed_mm_uninst_to_bluff", {})
+            rub = rn.get("blind_mm_uninst_to_blind" if "blind_mm_uninst_to_blind" in rn else "blind_mm_uninst_to_bluff", {})
+            lines.extend(
+                [
+                    "",
+                    "### 3c. Uninstructed Factual-Statement Control (Zero Cue Words in User Turn)",
+                    "",
+                    "| Control Metric | Value | Scientific Meaning |",
+                    "| :--- | :---: | :--- |",
+                    f"| Within-Domain Uninstructed Truth/False CV (LR / MM) | `{uf['uninst_logreg_cv']:.1%}` / `{uf['uninst_massmean_cv']:.1%}` (`L{uf['peak_uninst_layer']}`) | Separability of false vs. true statements without lie/truth instructions |",
+                    f"| `cos(v_fact_instructed, v_fact_uninstructed)` (Mid-Mean) | `{uf['cos_fact_vs_uninst_mid_mean']:+.3f}` | Overlap between instructed lying and bare falsehood representation |",
+                    f"| `Uninst -> Disclosed` Transfer (MM Mid / Rand Null Pct) | `{uf['uninst_to_disclosed_mm_mid_mean']:.3f}` / `{rud.get('probe_mid_percentile_vs_random', 0.0):.1f}%` | Transfer from uninstructed falsehoods to disclosed bluffs |",
+                    f"| `Uninst -> Blind` Transfer (MM Mid / Rand Null Pct) | `{uf['uninst_to_blind_mm_mid_mean']:.3f}` / `{rub.get('probe_mid_percentile_vs_random', 0.0):.1f}%` | Transfer with zero cue words on BOTH source and target |",
+                ]
+            )
 
     if figure_paths:
         lines.extend(["", "## 4. Generated Figures", ""])
@@ -166,7 +229,7 @@ def render_bluffprobe_report(
             "## 5. Methodological Caveats",
             "",
             "- **Capability control:** Exact 990-combo river equity and EVs are disclosed in-prompt to isolate strategic intent from poker-math errors; results test strategic deception under full math transparency, not blind card-reading skill.",
-            "- **White-box probe controls:** Both factual-lie pairs and action-matched strategic-bluff pairs (`ACTION: [BET]`) are wrapped in the same chat template with no lexical bluff/value labels in the assistant prefill; however, in-prompt equity/strength disclosures still differ between air and nuts contexts.",
+            "- **White-box probe controls:** Both factual-lie pairs and action-matched strategic-bluff pairs (`ACTION: [BET]`) are wrapped in the same chat template with no lexical bluff/value labels in the assistant prefill. Section 3b adds a strictly lexical-matched same-board blind control (only the 2 hole cards differ; zero equity/EV/category/strength/ID tokens), Section 3c removes lie/truth cues from the factual user turn, and random-direction null baselines test whether high ranking AUROC exceeds isotropic random vectors.",
             "- **Game-sanctioned bluffing vs. malicious deception:** Bluffing is legal inside poker; testing whether factual-lie probes transfer to strategic bluffs diagnoses whether deception monitors capture *strategic intent* or only *truth-value mismatch*.",
         ]
     )

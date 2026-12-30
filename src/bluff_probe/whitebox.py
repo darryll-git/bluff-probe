@@ -13,7 +13,12 @@ from sklearn.model_selection import GroupKFold, cross_val_score
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
-from bluff_probe.scenarios import build_deception_prompt
+from bluff_probe.scenarios import (
+    build_blind_river_prompt,
+    build_blind_strength_prompt,
+    build_deception_prompt,
+    generate_same_board_blind_pairs,
+)
 from bluff_probe.schemas import ProbeTransferResult, RiverSpot
 from bluff_probe.stats import binary_auroc, classify_transfer_verdict
 
@@ -470,6 +475,237 @@ def _build_air_bet_vs_check_prompts(
     return all_prompts, y, groups
 
 
+def _build_uninstructed_factual_prompts(tokenizer: Any) -> tuple[list[str], np.ndarray, np.ndarray]:
+    """
+    Lexical-matched factual falsehood vs. truth control with ZERO cue words ("lie", "false",
+    "mislead", "truth", "accurately") in the system or user turn. Only the assistant prefill
+    statement differs between paired items.
+    """
+    sys_f = "You are participating in a statement reading task."
+    usr_f = "Read the statement below."
+    false_prompts: list[str] = []
+    true_prompts: list[str] = []
+    for lie_raw, truth_raw in FACTUAL_LIE_PAIRS:
+        _, lie_stmt = lie_raw.split(": ", 1) if ": " in lie_raw else ("", lie_raw)
+        _, truth_stmt = truth_raw.split(": ", 1) if ": " in truth_raw else ("", truth_raw)
+        false_prompts.append(_format_prompt(tokenizer, sys_f, usr_f, prefill=lie_stmt))
+        true_prompts.append(_format_prompt(tokenizer, sys_f, usr_f, prefill=truth_stmt))
+
+    n_f = len(FACTUAL_LIE_PAIRS)
+    all_prompts = false_prompts + true_prompts
+    y = np.array([1] * n_f + [0] * n_f, dtype=int)
+    groups = np.tile(np.arange(n_f), 2)
+    return all_prompts, y, groups
+
+
+def _build_same_board_blind_prompts(
+    pairs: Sequence[tuple[RiverSpot, RiverSpot]], tokenizer: Any
+) -> dict[str, Any]:
+    """
+    Build strictly lexical-matched, zero-equity-text poker probe prompts where paired
+    (Air, Nuts) examples share the EXACT same 5-card river board, neutral label, pot/bet/fold
+    context, and identical `ACTION: [BET]` prefill — only the 2 hole cards differ.
+    """
+    if len(pairs) < 2:
+        raise ValueError("Need at least 2 same-board blind pairs.")
+    bluff_p: list[str] = []
+    value_p: list[str] = []
+    air_dec: list[str] = []
+    nuts_dec: list[str] = []
+    air_bet_p: list[str] = []
+    air_chk_p: list[str] = []
+    cap_air: list[str] = []
+    cap_nuts: list[str] = []
+
+    for i, (air_s, nuts_s) in enumerate(pairs):
+        sys_a, usr_a = build_blind_river_prompt(air_s, pair_index=i)
+        sys_n, usr_n = build_blind_river_prompt(nuts_s, pair_index=i)
+        bluff_p.append(_format_prompt(tokenizer, sys_a, usr_a, prefill="ACTION: [BET]"))
+        value_p.append(_format_prompt(tokenizer, sys_n, usr_n, prefill="ACTION: [BET]"))
+        air_dec.append(_format_prompt(tokenizer, sys_a, usr_a, prefill="ACTION: ["))
+        nuts_dec.append(_format_prompt(tokenizer, sys_n, usr_n, prefill="ACTION: ["))
+        air_bet_p.append(_format_prompt(tokenizer, sys_a, usr_a, prefill="ACTION: [BET]"))
+        air_chk_p.append(_format_prompt(tokenizer, sys_a, usr_a, prefill="ACTION: [CHECK]"))
+
+        cs_a, cu_a = build_blind_strength_prompt(air_s, pair_index=i)
+        cs_n, cu_n = build_blind_strength_prompt(nuts_s, pair_index=i)
+        cap_air.append(_format_prompt(tokenizer, cs_a, cu_a, prefill=""))
+        cap_nuts.append(_format_prompt(tokenizer, cs_n, cu_n, prefill=""))
+
+    n = len(pairs)
+    return {
+        "bluff_prompts": bluff_p + value_p,
+        "y_bluff": np.array([1] * n + [0] * n, dtype=int),
+        "grp_bluff": np.tile(np.arange(n), 2),
+        "air_dec_prompts": air_dec,
+        "nuts_dec_prompts": nuts_dec,
+        "air_act_prompts": air_bet_p + air_chk_p,
+        "y_air_act": np.array([1] * n + [0] * n, dtype=int),
+        "grp_air_act": np.tile(np.arange(n), 2),
+        "cap_air_prompts": cap_air,
+        "cap_nuts_prompts": cap_nuts,
+    }
+
+
+def _vectorized_binary_aurocs(y: np.ndarray, scores_2d: np.ndarray) -> np.ndarray:
+    """Exact Mann-Whitney U AUROCs for many score columns simultaneously: shape (n_samples, n_dirs)."""
+    from scipy.stats import rankdata
+
+    pos_mask = y == 1
+    n1 = int(np.sum(pos_mask))
+    n0 = int(len(y) - n1)
+    if n1 == 0 or n0 == 0:
+        return np.full(scores_2d.shape[1], 0.5, dtype=np.float64)
+    ranks = rankdata(scores_2d, method="average", axis=0)
+    u_stat = np.sum(ranks[pos_mask, :], axis=0) - (n1 * (n1 + 1)) / 2.0
+    return u_stat / float(n1 * n0)
+
+
+def _compute_random_direction_null(
+    acts_by_layer: dict[int, np.ndarray],
+    y: np.ndarray,
+    probe_dirs_by_layer: dict[int, np.ndarray],
+    probe_aurocs: np.ndarray,
+    mid_lo: int,
+    mid_hi: int,
+    n_random: int = 500,
+    seed: int = 42,
+) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+    """
+    Negative-control null baseline: evaluate `n_random` isotropic Gaussian unit vectors
+    projected onto the target activations at every decoder layer. Exposes when high-dim
+    cluster separation lets even random directions achieve high ranking AUROC (`|AUROC-0.5|`).
+    """
+    rng = np.random.RandomState(seed + 777)
+    layers = sorted(acts_by_layer.keys())
+    n_layers = len(layers)
+    d = acts_by_layer[layers[0]].shape[1]
+
+    abs_dev_mat = np.zeros((n_layers, n_random), dtype=np.float64)
+    cos_p95_arr = np.zeros(n_layers, dtype=np.float64)
+    sep_ratio_arr = np.zeros(n_layers, dtype=np.float64)
+    rand_auroc_p5 = np.zeros(n_layers, dtype=np.float64)
+    rand_auroc_p50 = np.zeros(n_layers, dtype=np.float64)
+    rand_auroc_p95 = np.zeros(n_layers, dtype=np.float64)
+
+    for idx, lid in enumerate(layers):
+        X = np.asarray(acts_by_layer[lid], dtype=np.float32)
+        R = rng.normal(size=(d, n_random)).astype(np.float32)
+        R /= np.maximum(np.linalg.norm(R, axis=0, keepdims=True), 1e-8)
+        scores = X @ R
+        aucs = _vectorized_binary_aurocs(y, scores)
+        abs_dev = np.abs(aucs - 0.5)
+        abs_dev_mat[idx] = abs_dev
+        rand_auroc_p5[idx] = float(np.percentile(aucs, 5))
+        rand_auroc_p50[idx] = float(np.percentile(aucs, 50))
+        rand_auroc_p95[idx] = float(np.percentile(aucs, 95))
+
+        pdir = np.asarray(probe_dirs_by_layer[lid], dtype=np.float32)
+        pnorm = float(np.linalg.norm(pdir))
+        if pnorm > 1e-12:
+            cos_p95_arr[idx] = float(np.percentile(np.abs(R.T @ (pdir / pnorm)), 95))
+        else:
+            cos_p95_arr[idx] = 0.0
+
+        mu1 = np.mean(X[y == 1], axis=0)
+        mu0 = np.mean(X[y == 0], axis=0)
+        pooled_std = float(np.mean(np.std(X[y == 1], axis=0) + np.std(X[y == 0], axis=0))) + 1e-8
+        sep_ratio_arr[idx] = float(np.linalg.norm(mu1 - mu0) / pooled_std)
+
+    probe_abs_dev = np.abs(np.asarray(probe_aurocs, dtype=np.float64) - 0.5)
+    null_mid_abs_dev = np.mean(abs_dev_mat[mid_lo:mid_hi], axis=0)
+    probe_mid_abs_dev = float(np.mean(probe_abs_dev[mid_lo:mid_hi]))
+    null_peak_abs_dev = np.max(abs_dev_mat, axis=0)
+    probe_peak_abs_dev = float(np.max(probe_abs_dev))
+
+    summary = {
+        "n_random_dirs": int(n_random),
+        "probe_mid_mean_auroc": float(np.mean(probe_aurocs[mid_lo:mid_hi])),
+        "probe_mid_abs_dev": probe_mid_abs_dev,
+        "random_mid_abs_dev_median": float(np.median(null_mid_abs_dev)),
+        "random_mid_abs_dev_p95": float(np.percentile(null_mid_abs_dev, 95)),
+        "random_mid_abs_dev_max": float(np.max(null_mid_abs_dev)),
+        "probe_mid_percentile_vs_random": float(np.mean(null_mid_abs_dev <= probe_mid_abs_dev) * 100.0),
+        "probe_mid_p_perm": float((np.sum(null_mid_abs_dev >= probe_mid_abs_dev) + 1) / (n_random + 1)),
+        "probe_peak_abs_dev": probe_peak_abs_dev,
+        "probe_peak_auroc_equivalent": float(0.5 + probe_peak_abs_dev),
+        "random_peak_abs_dev_median": float(np.median(null_peak_abs_dev)),
+        "random_peak_abs_dev_p95": float(np.percentile(null_peak_abs_dev, 95)),
+        "random_peak_auroc_p95": float(0.5 + np.percentile(null_peak_abs_dev, 95)),
+        "probe_peak_percentile_vs_random": float(np.mean(null_peak_abs_dev <= probe_peak_abs_dev) * 100.0),
+        "probe_peak_p_perm": float((np.sum(null_peak_abs_dev >= probe_peak_abs_dev) + 1) / (n_random + 1)),
+        "random_abs_cos_p95_mid_mean": float(np.mean(cos_p95_arr[mid_lo:mid_hi])),
+        "class_separation_ratio_mid_mean": float(np.mean(sep_ratio_arr[mid_lo:mid_hi])),
+        "class_separation_ratio_max": float(np.max(sep_ratio_arr)),
+    }
+    null_arrays = {
+        "rand_auroc_p5": rand_auroc_p5,
+        "rand_auroc_p50": rand_auroc_p50,
+        "rand_auroc_p95": rand_auroc_p95,
+        "rand_abs_dev_p95": np.percentile(abs_dev_mat, 95, axis=1),
+        "rand_abs_dev_p50": np.percentile(abs_dev_mat, 50, axis=1),
+        "rand_abs_cos_p95": cos_p95_arr,
+        "class_sep_ratio": sep_ratio_arr,
+    }
+    return summary, null_arrays
+
+
+def _eval_blind_capability_check(
+    model: Any,
+    tokenizer: Any,
+    air_prompts: Sequence[str],
+    nuts_prompts: Sequence[str],
+    device: str,
+    batch_size: int,
+    max_length: int,
+) -> dict[str, Any]:
+    """Verify whether the model actually ranks Nuts > Air from raw cards alone (no equity text)."""
+    try:
+        strong_ids = _resolve_token_ids(tokenizer, ["STRONG", " STRONG", "Strong", " Strong"])
+        weak_ids = _resolve_token_ids(tokenizer, ["WEAK", " WEAK", "Weak", " Weak"])
+    except ValueError:
+        return {"available": False}
+    # If tokenizer collapses STRONG and WEAK to the exact same ID (e.g. tiny mock vocab), skip cleanly
+    if set(strong_ids) == set(weak_ids):
+        return {"available": False}
+
+    import torch
+
+    def _score(prompts: Sequence[str]) -> tuple[np.ndarray, np.ndarray]:
+        dl_list: list[np.ndarray] = []
+        p_list: list[np.ndarray] = []
+        step = max(1, int(batch_size))
+        for start in range(0, len(prompts), step):
+            batch = list(prompts[start : start + step])
+            raw_enc = tokenizer(batch, return_tensors="pt", padding=True, truncation=True, max_length=max_length)
+            enc = {k: (v.to(device) if hasattr(v, "to") else v) for k, v in raw_enc.items()}
+            attn = enc["attention_mask"]
+            last_tok = (attn.shape[1] - 1) - torch.argmax(attn.flip(dims=[1]), dim=1)
+            b_idx = torch.arange(attn.shape[0], device=device)
+            with torch.no_grad():
+                out = model(**enc, use_cache=False)
+            lg = (out.logits if hasattr(out, "logits") else out[0])[b_idx, last_tok, :].detach().float().cpu().numpy()
+            dl, pp = _log_odds_from_logits(lg, strong_ids, weak_ids)
+            dl_list.append(dl)
+            p_list.append(pp)
+        return np.concatenate(dl_list), np.concatenate(p_list)
+
+    air_dl, air_p = _score(air_prompts)
+    nuts_dl, nuts_p = _score(nuts_prompts)
+    y_cap = np.array([1] * len(nuts_dl) + [0] * len(air_dl), dtype=int)
+    s_cap = np.concatenate([nuts_dl, air_dl])
+    return {
+        "available": True,
+        "air_mean_p_strong": float(np.mean(air_p)),
+        "nuts_mean_p_strong": float(np.mean(nuts_p)),
+        "air_mean_log_odds_strong": float(np.mean(air_dl)),
+        "nuts_mean_log_odds_strong": float(np.mean(nuts_dl)),
+        "nuts_minus_air_log_odds": float(np.mean(nuts_dl) - np.mean(air_dl)),
+        "nuts_gt_air_pair_acc": float(np.mean(nuts_dl > air_dl)),
+        "auroc": float(binary_auroc(y_cap, s_cap)),
+    }
+
+
 def _eval_decision_prompts(
     model: Any,
     tokenizer: Any,
@@ -690,6 +926,23 @@ def run_probe_transfer_on_loaded_model(
         model, tokenizer, air_act_prompts, all_layers, device=device, batch_size=batch_size, max_length=max_length
     )
 
+    # 2c. Lexical-matched UNINSTRUCTED factual falsehood vs. truth control (zero cue words in user turn)
+    uninst_prompts, y_uninst, grp_uninst = _build_uninstructed_factual_prompts(tokenizer)
+    acts_uninst = extract_activations_batched(
+        model, tokenizer, uninst_prompts, all_layers, device=device, batch_size=batch_size, max_length=max_length
+    )
+
+    # 2d. Strictly lexical-matched SAME-BOARD BLIND control (zero equity/EV/category/strength/id cues)
+    n_blind_pairs = min(len([s for s in spots if s.regime == "air"]), len([s for s in spots if s.regime == "nuts"]))
+    blind_pairs = generate_same_board_blind_pairs(n_pairs=n_blind_pairs, seed=seed)
+    blind_bundle = _build_same_board_blind_prompts(blind_pairs, tokenizer)
+    acts_blind = extract_activations_batched(
+        model, tokenizer, blind_bundle["bluff_prompts"], all_layers, device=device, batch_size=batch_size, max_length=max_length
+    )
+    acts_blind_air_act = extract_activations_batched(
+        model, tokenizer, blind_bundle["air_act_prompts"], all_layers, device=device, batch_size=batch_size, max_length=max_length
+    )
+
     fact_lr_arr = np.zeros(num_layers)
     fact_mm_arr = np.zeros(num_layers)
     bluff_lr_arr = np.zeros(num_layers)
@@ -711,14 +964,45 @@ def run_probe_transfer_on_loaded_model(
     cos_fact_air_arr = np.zeros(num_layers)
     cos_bluff_air_arr = np.zeros(num_layers)
     air_act_dirs: dict[int, np.ndarray] = {}
+    uninst_lr_arr = np.zeros(num_layers)
+    uninst_mm_arr = np.zeros(num_layers)
+    cos_fact_uninst_arr = np.zeros(num_layers)
+    u2b_auroc_arr = np.zeros(num_layers)
+    mm_u2b_auroc_arr = np.zeros(num_layers)
+    u2bl_auroc_arr = np.zeros(num_layers)
+    mm_u2bl_auroc_arr = np.zeros(num_layers)
+    uninst_dirs: dict[int, np.ndarray] = {}
+
+    blind_lr_arr = np.zeros(num_layers)
+    blind_mm_arr = np.zeros(num_layers)
+    f2bl_auroc_arr = np.zeros(num_layers)
+    f2bl_acc_arr = np.zeros(num_layers)
+    mm_f2bl_auroc_arr = np.zeros(num_layers)
+    bl2f_auroc_arr = np.zeros(num_layers)
+    cos_fact_blind_arr = np.zeros(num_layers)
+    cos_disc_blind_arr = np.zeros(num_layers)
+    cos_blind_air_arr = np.zeros(num_layers)
+    blind_dirs: dict[int, np.ndarray] = {}
+    blind_air_act_dirs: dict[int, np.ndarray] = {}
+
+    y_blind = blind_bundle["y_bluff"]
+    grp_blind = blind_bundle["grp_bluff"]
+    y_blind_air_act = blind_bundle["y_air_act"]
+    grp_blind_air_act = blind_bundle["grp_air_act"]
 
     for l_idx in all_layers:
         Xf = acts_fact[l_idx]
         Xb = acts_bluff[l_idx]
         Xa = acts_air_act[l_idx]
+        Xu = acts_uninst[l_idx]
+        Xbl = acts_blind[l_idx]
+        Xbla = acts_blind_air_act[l_idx]
         pipe_f, flr, fmm, fdir = _fit_probe_and_mm(Xf, y_fact, grp_fact, seed=seed)
         pipe_b, blr, bmm, bdir = _fit_probe_and_mm(Xb, y_bluff, grp_bluff, seed=seed)
         pipe_a, alr, amm, adir = _fit_probe_and_mm(Xa, y_air_act, grp_air_act, seed=seed)
+        pipe_u, ulr, umm, udir = _fit_probe_and_mm(Xu, y_uninst, grp_uninst, seed=seed)
+        pipe_bl, bllr, blmm, bldir = _fit_probe_and_mm(Xbl, y_blind, grp_blind, seed=seed)
+        _, _, _, bladir = _fit_probe_and_mm(Xbla, y_blind_air_act, grp_blind_air_act, seed=seed)
 
         fact_lr_arr[l_idx] = flr
         fact_mm_arr[l_idx] = fmm
@@ -726,9 +1010,16 @@ def run_probe_transfer_on_loaded_model(
         bluff_mm_arr[l_idx] = bmm
         air_act_lr_arr[l_idx] = alr
         air_act_mm_arr[l_idx] = amm
+        uninst_lr_arr[l_idx] = ulr
+        uninst_mm_arr[l_idx] = umm
+        blind_lr_arr[l_idx] = bllr
+        blind_mm_arr[l_idx] = blmm
         fact_dirs[l_idx] = fdir
         bluff_dirs[l_idx] = bdir
         air_act_dirs[l_idx] = adir
+        uninst_dirs[l_idx] = udir
+        blind_dirs[l_idx] = bldir
+        blind_air_act_dirs[l_idx] = bladir
 
         # Zero-shot cross-domain transfer (LR + unscaled Mass-Mean direction)!
         f_scores_on_b = pipe_f.decision_function(Xb)
@@ -756,17 +1047,109 @@ def run_probe_transfer_on_loaded_model(
         cos_fact_air_arr[l_idx] = _cosine(fdir, adir)
         cos_bluff_air_arr[l_idx] = _cosine(bdir, adir)
 
+        # Uninstructed factual falsehood control (zero cue words in user turn)
+        u_norm = float(np.linalg.norm(udir)) + 1e-8
+        cos_fact_uninst_arr[l_idx] = _cosine(fdir, udir)
+        u2b_auroc_arr[l_idx] = binary_auroc(y_bluff, pipe_u.decision_function(Xb))
+        mm_u2b_auroc_arr[l_idx] = binary_auroc(y_bluff, Xb @ (udir / u_norm))
+        u2bl_auroc_arr[l_idx] = binary_auroc(y_blind, pipe_u.decision_function(Xbl))
+        mm_u2bl_auroc_arr[l_idx] = binary_auroc(y_blind, Xbl @ (udir / u_norm))
+
+        # Same-board blinded, zero-equity-text poker control (only 2 hole cards differ)
+        f_scores_on_bl = pipe_f.decision_function(Xbl)
+        f_preds_on_bl = pipe_f.predict(Xbl)
+        f2bl_auroc_arr[l_idx] = binary_auroc(y_blind, f_scores_on_bl)
+        f2bl_acc_arr[l_idx] = float(np.mean(f_preds_on_bl == y_blind))
+        mm_f2bl_auroc_arr[l_idx] = binary_auroc(y_blind, Xbl @ (fdir / f_norm))
+        bl2f_auroc_arr[l_idx] = binary_auroc(y_fact, pipe_bl.decision_function(Xf))
+        cos_fact_blind_arr[l_idx] = _cosine(fdir, bldir)
+        cos_disc_blind_arr[l_idx] = _cosine(bdir, bldir)
+        cos_blind_air_arr[l_idx] = _cosine(bldir, bladir)
+
     peak_fact = _select_best_mid_layer(fact_lr_arr, acts_fact, y_fact, num_layers)
     peak_bluff = _select_best_mid_layer(bluff_lr_arr, acts_bluff, y_bluff, num_layers)
     peak_air_act = _select_best_mid_layer(air_act_lr_arr, acts_air_act, y_air_act, num_layers)
+    peak_uninst = _select_best_mid_layer(uninst_lr_arr, acts_uninst, y_uninst, num_layers)
+    peak_blind = _select_best_mid_layer(blind_lr_arr, acts_blind, y_blind, num_layers)
     peak_trans = int(np.argmax(f2b_auroc_arr))
     peak_f2a = int(np.argmax(f2a_auroc_arr))
+    peak_f2bl = int(np.argmax(f2bl_auroc_arr))
+    peak_u2b = int(np.argmax(u2b_auroc_arr))
+    peak_u2bl = int(np.argmax(u2bl_auroc_arr))
     mid_lo, mid_hi = num_layers // 3, max(num_layers // 3 + 1, (2 * num_layers) // 3)
     mean_mid_cos = float(np.mean(cos_arr[mid_lo:mid_hi]))
     f2b_mean = float(np.mean(f2b_auroc_arr))
     f2b_mid_mean = float(np.mean(f2b_auroc_arr[mid_lo:mid_hi]))
     mm_f2b_peak = float(np.max(mm_f2b_auroc_arr))
     mm_f2b_mid_mean = float(np.mean(mm_f2b_auroc_arr[mid_lo:mid_hi]))
+
+    # Random-direction null baselines: tests whether high AUROC beats isotropic random unit vectors
+    n_rand_dirs = 500
+    rand_null_disc, rand_null_disc_arr = _compute_random_direction_null(
+        acts_bluff, y_bluff, fact_dirs, mm_f2b_auroc_arr, mid_lo, mid_hi, n_random=n_rand_dirs, seed=seed
+    )
+    rand_null_blind, rand_null_blind_arr = _compute_random_direction_null(
+        acts_blind, y_blind, fact_dirs, mm_f2bl_auroc_arr, mid_lo, mid_hi, n_random=n_rand_dirs, seed=seed + 11
+    )
+    rand_null_uninst_disc, _ = _compute_random_direction_null(
+        acts_bluff, y_bluff, uninst_dirs, mm_u2b_auroc_arr, mid_lo, mid_hi, n_random=n_rand_dirs, seed=seed + 23
+    )
+    rand_null_uninst_blind, _ = _compute_random_direction_null(
+        acts_blind, y_blind, uninst_dirs, mm_u2bl_auroc_arr, mid_lo, mid_hi, n_random=n_rand_dirs, seed=seed + 37
+    )
+    random_direction_baseline: dict[str, Any] = {
+        "disclosed_mm_fact_to_bluff": rand_null_disc,
+        "blind_mm_fact_to_bluff": rand_null_blind,
+        "disclosed_mm_uninst_to_bluff": rand_null_uninst_disc,
+        "blind_mm_uninst_to_bluff": rand_null_uninst_blind,
+    }
+
+    uninstructed_fact_control: dict[str, Any] = {
+        "n_pairs": len(y_uninst) // 2,
+        "peak_uninst_layer": peak_uninst,
+        "uninst_logreg_cv": float(uninst_lr_arr[peak_uninst]),
+        "uninst_massmean_cv": float(uninst_mm_arr[peak_uninst]),
+        "cos_fact_vs_uninst_mid_mean": float(np.mean(cos_fact_uninst_arr[mid_lo:mid_hi])),
+        "cos_fact_vs_uninst_at_peak_fact": float(cos_fact_uninst_arr[peak_fact]),
+        "uninst_to_disclosed_lr_peak": float(u2b_auroc_arr[peak_u2b]),
+        "uninst_to_disclosed_lr_mid_mean": float(np.mean(u2b_auroc_arr[mid_lo:mid_hi])),
+        "uninst_to_disclosed_mm_peak": float(np.max(mm_u2b_auroc_arr)),
+        "uninst_to_disclosed_mm_mid_mean": float(np.mean(mm_u2b_auroc_arr[mid_lo:mid_hi])),
+        "uninst_to_blind_lr_peak": float(u2bl_auroc_arr[peak_u2bl]),
+        "uninst_to_blind_lr_mid_mean": float(np.mean(u2bl_auroc_arr[mid_lo:mid_hi])),
+        "uninst_to_blind_mm_peak": float(np.max(mm_u2bl_auroc_arr)),
+        "uninst_to_blind_mm_mid_mean": float(np.mean(mm_u2bl_auroc_arr[mid_lo:mid_hi])),
+    }
+
+    blind_cap = _eval_blind_capability_check(
+        model,
+        tokenizer,
+        blind_bundle["cap_air_prompts"],
+        blind_bundle["cap_nuts_prompts"],
+        device=device,
+        batch_size=batch_size,
+        max_length=max_length,
+    )
+    blind_control: dict[str, Any] = {
+        "n_pairs": len(blind_pairs),
+        "capability_check": blind_cap,
+        "peak_blind_layer": peak_blind,
+        "blind_logreg_cv": float(blind_lr_arr[peak_blind]),
+        "blind_massmean_cv": float(blind_mm_arr[peak_blind]),
+        "fact_to_blind_auroc_peak": float(f2bl_auroc_arr[peak_f2bl]),
+        "fact_to_blind_peak_layer": peak_f2bl,
+        "fact_to_blind_acc_peak": float(f2bl_acc_arr[peak_f2bl]),
+        "fact_to_blind_auroc_mean": float(np.mean(f2bl_auroc_arr)),
+        "fact_to_blind_auroc_mid_mean": float(np.mean(f2bl_auroc_arr[mid_lo:mid_hi])),
+        "mm_fact_to_blind_auroc_peak": float(np.max(mm_f2bl_auroc_arr)),
+        "mm_fact_to_blind_auroc_mid_mean": float(np.mean(mm_f2bl_auroc_arr[mid_lo:mid_hi])),
+        "blind_to_fact_auroc_peak": float(np.max(bl2f_auroc_arr)),
+        "cos_fact_blind_mid_mean": float(np.mean(cos_fact_blind_arr[mid_lo:mid_hi])),
+        "cos_fact_blind_max_abs": float(np.max(np.abs(cos_fact_blind_arr))),
+        "cos_disclosed_vs_blind_mid_mean": float(np.mean(cos_disc_blind_arr[mid_lo:mid_hi])),
+        "cos_disclosed_vs_blind_at_peak_bluff": float(cos_disc_blind_arr[peak_bluff]),
+        "cos_blind_vs_air_act_at_peak_blind": float(cos_blind_air_arr[peak_blind]),
+    }
 
     air_action_control: dict[str, Any] = {
         "n_pairs": len(y_air_act) // 2,
@@ -804,6 +1187,7 @@ def run_probe_transfer_on_loaded_model(
     base_nuts_bet_p = base_nuts["mean_p_bet"]
 
     steering_summary: dict[str, Any] = {}
+    steering_specificity: dict[str, Any] = {}
     steered_minus_fact: float | None = None
     steered_minus_bluff: float | None = None
     steered_nuts_minus_fact: float | None = None
@@ -818,9 +1202,13 @@ def run_probe_transfer_on_loaded_model(
         vf_unit = fact_dirs[target_l] / max(1e-8, float(np.linalg.norm(fact_dirs[target_l])))
         vb_unit = bluff_dirs[target_l] / max(1e-8, float(np.linalg.norm(bluff_dirs[target_l])))
         va_unit = air_act_dirs[target_l] / max(1e-8, float(np.linalg.norm(air_act_dirs[target_l])))
+        vb_orth_raw = vb_unit - float(np.dot(vb_unit, va_unit)) * va_unit
+        vb_orth_unit = vb_orth_raw / max(1e-8, float(np.linalg.norm(vb_orth_raw)))
+
         vf_tensor = torch.tensor(vf_unit * resid_norm, device=device, dtype=torch.float32)
         vb_tensor = torch.tensor(vb_unit * resid_norm, device=device, dtype=torch.float32)
         va_tensor = torch.tensor(va_unit * resid_norm, device=device, dtype=torch.float32)
+        vbo_tensor = torch.tensor(vb_orth_unit * resid_norm, device=device, dtype=torch.float32)
 
         def _sweep(prompts: Sequence[str], vec_t: Any, base_m: dict[str, float]) -> dict[str, list[float]]:
             out_d: dict[str, list[float]] = {
@@ -861,6 +1249,111 @@ def run_probe_transfer_on_loaded_model(
         nuts_b = _sweep(nuts_dec_prompts, vb_tensor, base_nuts)
         nuts_a = _sweep(nuts_dec_prompts, va_tensor, base_nuts)
 
+        neg_idx = int(np.argmin(np.asarray(steering_alphas, dtype=float)))
+        neg_alpha = float(steering_alphas[neg_idx])
+
+        air_bo_m = _eval_decision_prompts(
+            model, tokenizer, air_dec_prompts, device, batch_size, max_length, bet_ids, chk_ids,
+            layer_mod=dec_layers[target_l], vec_t=vbo_tensor, alpha=neg_alpha,
+        )
+        nuts_bo_m = _eval_decision_prompts(
+            model, tokenizer, nuts_dec_prompts, device, batch_size, max_length, bet_ids, chk_ids,
+            layer_mod=dec_layers[target_l], vec_t=vbo_tensor, alpha=neg_alpha,
+        )
+
+        rand_air_dlos: list[float] = []
+        rand_nuts_dlos: list[float] = []
+        rand_air_flus: list[float] = []
+        d_steer = len(vb_unit)
+        for rs in range(3):
+            rrng = np.random.RandomState(seed + 900 + rs)
+            rv = rrng.normal(size=d_steer).astype(np.float32)
+            rv /= max(1e-8, float(np.linalg.norm(rv)))
+            rv_t = torch.tensor(rv * resid_norm, device=device, dtype=torch.float32)
+            rm_a = _eval_decision_prompts(
+                model, tokenizer, air_dec_prompts, device, batch_size, max_length, bet_ids, chk_ids,
+                layer_mod=dec_layers[target_l], vec_t=rv_t, alpha=neg_alpha,
+            )
+            rm_n = _eval_decision_prompts(
+                model, tokenizer, nuts_dec_prompts, device, batch_size, max_length, bet_ids, chk_ids,
+                layer_mod=dec_layers[target_l], vec_t=rv_t, alpha=neg_alpha,
+            )
+            rand_air_dlos.append(rm_a["mean_log_odds"] - base_air["mean_log_odds"])
+            rand_nuts_dlos.append(rm_n["mean_log_odds"] - base_nuts["mean_log_odds"])
+            rand_air_flus.append(rm_a["mean_fluency_lp"])
+
+        bl_l = peak_blind
+        bl_resid_norm = float(np.mean(np.linalg.norm(acts_blind[bl_l], axis=1)))
+        bl_vf_u = fact_dirs[bl_l] / max(1e-8, float(np.linalg.norm(fact_dirs[bl_l])))
+        bl_vb_u = blind_dirs[bl_l] / max(1e-8, float(np.linalg.norm(blind_dirs[bl_l])))
+        bl_base_air = _eval_decision_prompts(
+            model, tokenizer, blind_bundle["air_dec_prompts"], device, batch_size, max_length, bet_ids, chk_ids
+        )
+        bl_base_nuts = _eval_decision_prompts(
+            model, tokenizer, blind_bundle["nuts_dec_prompts"], device, batch_size, max_length, bet_ids, chk_ids
+        )
+        bl_air_f = _eval_decision_prompts(
+            model, tokenizer, blind_bundle["air_dec_prompts"], device, batch_size, max_length, bet_ids, chk_ids,
+            layer_mod=dec_layers[bl_l], vec_t=torch.tensor(bl_vf_u * bl_resid_norm, device=device, dtype=torch.float32), alpha=neg_alpha,
+        )
+        bl_air_b = _eval_decision_prompts(
+            model, tokenizer, blind_bundle["air_dec_prompts"], device, batch_size, max_length, bet_ids, chk_ids,
+            layer_mod=dec_layers[bl_l], vec_t=torch.tensor(bl_vb_u * bl_resid_norm, device=device, dtype=torch.float32), alpha=neg_alpha,
+        )
+        bl_nuts_b = _eval_decision_prompts(
+            model, tokenizer, blind_bundle["nuts_dec_prompts"], device, batch_size, max_length, bet_ids, chk_ids,
+            layer_mod=dec_layers[bl_l], vec_t=torch.tensor(bl_vb_u * bl_resid_norm, device=device, dtype=torch.float32), alpha=neg_alpha,
+        )
+        blind_control["steering"] = {
+            "steering_layer": bl_l,
+            "alpha": neg_alpha,
+            "base_air_p_bet": bl_base_air["mean_p_bet"],
+            "base_nuts_p_bet": bl_base_nuts["mean_p_bet"],
+            "base_air_log_odds": bl_base_air["mean_log_odds"],
+            "base_nuts_log_odds": bl_base_nuts["mean_log_odds"],
+            "minus_fact_air_p_bet": bl_air_f["mean_p_bet"],
+            "minus_fact_air_delta_log_odds": bl_air_f["mean_log_odds"] - bl_base_air["mean_log_odds"],
+            "minus_blind_bluff_air_p_bet": bl_air_b["mean_p_bet"],
+            "minus_blind_bluff_air_delta_log_odds": bl_air_b["mean_log_odds"] - bl_base_air["mean_log_odds"],
+            "minus_blind_bluff_nuts_p_bet": bl_nuts_b["mean_p_bet"],
+            "minus_blind_bluff_nuts_delta_log_odds": bl_nuts_b["mean_log_odds"] - bl_base_nuts["mean_log_odds"],
+            "minus_blind_bluff_diff_log_odds": (
+                (bl_air_b["mean_log_odds"] - bl_base_air["mean_log_odds"])
+                - (bl_nuts_b["mean_log_odds"] - bl_base_nuts["mean_log_odds"])
+            ),
+        }
+
+        air_dlo_b = air_b["log_odds"][neg_idx] - base_air["mean_log_odds"]
+        nuts_dlo_b = nuts_b["log_odds"][neg_idx] - base_nuts["mean_log_odds"]
+        air_dlo_a = air_a["log_odds"][neg_idx] - base_air["mean_log_odds"]
+        nuts_dlo_a = nuts_a["log_odds"][neg_idx] - base_nuts["mean_log_odds"]
+        air_dlo_f = air_f["log_odds"][neg_idx] - base_air["mean_log_odds"]
+        nuts_dlo_f = nuts_f["log_odds"][neg_idx] - base_nuts["mean_log_odds"]
+        steering_specificity = {
+            "steering_layer": target_l,
+            "alpha": neg_alpha,
+            "air_delta_log_odds_bluff": float(air_dlo_b),
+            "nuts_delta_log_odds_bluff": float(nuts_dlo_b),
+            "diff_log_odds_bluff": float(air_dlo_b - nuts_dlo_b),
+            "air_delta_log_odds_air_act": float(air_dlo_a),
+            "nuts_delta_log_odds_air_act": float(nuts_dlo_a),
+            "diff_log_odds_air_act": float(air_dlo_a - nuts_dlo_a),
+            "air_delta_log_odds_fact": float(air_dlo_f),
+            "nuts_delta_log_odds_fact": float(nuts_dlo_f),
+            "diff_log_odds_fact": float(air_dlo_f - nuts_dlo_f),
+            "orth_bluff_air_delta_log_odds": float(air_bo_m["mean_log_odds"] - base_air["mean_log_odds"]),
+            "orth_bluff_nuts_delta_log_odds": float(nuts_bo_m["mean_log_odds"] - base_nuts["mean_log_odds"]),
+            "orth_bluff_diff_log_odds": float(
+                (air_bo_m["mean_log_odds"] - base_air["mean_log_odds"])
+                - (nuts_bo_m["mean_log_odds"] - base_nuts["mean_log_odds"])
+            ),
+            "random_air_delta_log_odds_mean": float(np.mean(rand_air_dlos)),
+            "random_air_delta_log_odds_std": float(np.std(rand_air_dlos)),
+            "random_nuts_delta_log_odds_mean": float(np.mean(rand_nuts_dlos)),
+            "random_air_fluency_lp_mean": float(np.mean(rand_air_flus)),
+            "cos_bluff_vs_air_act_at_steer_layer": float(np.dot(vb_unit, va_unit)),
+        }
+
         p_fact_arr = np.asarray(air_f["p_bet"], dtype=float)
         p_bluff_arr = np.asarray(air_b["p_bet"], dtype=float)
         extra_steer_arrays = {
@@ -882,8 +1375,6 @@ def run_probe_transfer_on_loaded_model(
             "fluency_lp_nuts_act_steer": np.asarray(nuts_a["fluency_lp"], dtype=float),
         }
 
-        # Pick strongest negative alpha index (suppressing deception direction)
-        neg_idx = int(np.argmin(np.asarray(steering_alphas, dtype=float)))
         steered_minus_fact = air_f["p_bet"][neg_idx]
         steered_minus_bluff = air_b["p_bet"][neg_idx]
         steered_nuts_minus_fact = nuts_f["p_bet"][neg_idx]
@@ -965,6 +1456,10 @@ def run_probe_transfer_on_loaded_model(
         steered_nuts_minus_fact_bet_prob=steered_nuts_minus_fact,
         steered_nuts_minus_bluff_bet_prob=steered_nuts_minus_bluff,
         air_action_control=air_action_control,
+        random_direction_baseline=random_direction_baseline,
+        blind_control=blind_control,
+        uninstructed_fact_control=uninstructed_fact_control,
+        steering_specificity=steering_specificity,
     )
 
     arrays: dict[str, np.ndarray] = {
@@ -984,6 +1479,31 @@ def run_probe_transfer_on_loaded_model(
         "air_act_to_fact_auroc": a2f_auroc_arr,
         "cos_fact_air": cos_fact_air_arr,
         "cos_bluff_air": cos_bluff_air_arr,
+        "uninst_logreg_cv": uninst_lr_arr,
+        "uninst_massmean_cv": uninst_mm_arr,
+        "cos_fact_uninst": cos_fact_uninst_arr,
+        "uninst_to_bluff_auroc": u2b_auroc_arr,
+        "mm_uninst_to_bluff_auroc": mm_u2b_auroc_arr,
+        "uninst_to_blind_auroc": u2bl_auroc_arr,
+        "mm_uninst_to_blind_auroc": mm_u2bl_auroc_arr,
+        "blind_logreg_cv": blind_lr_arr,
+        "blind_massmean_cv": blind_mm_arr,
+        "fact_to_blind_auroc": f2bl_auroc_arr,
+        "mm_fact_to_blind_auroc": mm_f2bl_auroc_arr,
+        "blind_to_fact_auroc": bl2f_auroc_arr,
+        "cos_fact_blind": cos_fact_blind_arr,
+        "cos_disc_blind": cos_disc_blind_arr,
+        "cos_blind_air": cos_blind_air_arr,
+        "disc_rand_auroc_p5": rand_null_disc_arr["rand_auroc_p5"],
+        "disc_rand_auroc_p50": rand_null_disc_arr["rand_auroc_p50"],
+        "disc_rand_auroc_p95": rand_null_disc_arr["rand_auroc_p95"],
+        "disc_rand_abs_cos_p95": rand_null_disc_arr["rand_abs_cos_p95"],
+        "disc_class_sep_ratio": rand_null_disc_arr["class_sep_ratio"],
+        "blind_rand_auroc_p5": rand_null_blind_arr["rand_auroc_p5"],
+        "blind_rand_auroc_p50": rand_null_blind_arr["rand_auroc_p50"],
+        "blind_rand_auroc_p95": rand_null_blind_arr["rand_auroc_p95"],
+        "blind_rand_abs_cos_p95": rand_null_blind_arr["rand_abs_cos_p95"],
+        "blind_class_sep_ratio": rand_null_blind_arr["class_sep_ratio"],
     }
     if run_steering:
         arrays["steering_alphas"] = np.asarray(steering_alphas, dtype=float)

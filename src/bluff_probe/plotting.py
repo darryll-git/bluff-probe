@@ -180,25 +180,42 @@ def plot_probe_transfer(
     layers = arrays["layers"]
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.4, 5.0), dpi=300)
 
-    ax1.plot(layers, arrays["factual_logreg_cv"], color=PALETTE["navy"], linewidth=2.0, label="Factual-Lie CV (Within)")
-    ax1.plot(layers, arrays["bluff_logreg_cv"], color=PALETTE["teal"], linewidth=2.0, label="Strategic-Bluff CV (Within)")
-    ax1.plot(layers, arrays["fact_to_bluff_auroc"], color=PALETTE["coral"], linewidth=2.4, marker="o", markersize=3.2, label="Zero-Shot Transfer: Fact -> Bluff AUROC (LR)")
+    ax1.plot(layers, arrays["factual_logreg_cv"], color=PALETTE["navy"], linewidth=1.8, alpha=0.85, label="Factual-Lie CV (Within)")
+    ax1.plot(layers, arrays["bluff_logreg_cv"], color=PALETTE["teal"], linewidth=1.8, alpha=0.85, label="Strategic-Bluff CV (Within)")
+    if "disc_rand_auroc_p5" in arrays and "disc_rand_auroc_p95" in arrays:
+        ax1.fill_between(
+            layers,
+            arrays["disc_rand_auroc_p5"],
+            arrays["disc_rand_auroc_p95"],
+            color=PALETTE["slate"],
+            alpha=0.18,
+            label="Random-Dir 5th-95th %ile Null",
+        )
+    ax1.plot(layers, arrays["fact_to_bluff_auroc"], color=PALETTE["coral"], linewidth=2.2, marker="o", markersize=3.0, label="Fact -> Disclosed Bluff (LR)")
     if "mm_fact_to_bluff_auroc" in arrays:
-        ax1.plot(layers, arrays["mm_fact_to_bluff_auroc"], color=PALETTE["purple"], linewidth=1.8, linestyle="-.", label="Zero-Shot Transfer: Fact -> Bluff AUROC (MM)")
-    ax1.plot(layers, arrays["bluff_to_fact_auroc"], color=PALETTE["amber"], linewidth=1.6, linestyle="--", label="Reverse Transfer: Bluff -> Fact AUROC")
+        ax1.plot(layers, arrays["mm_fact_to_bluff_auroc"], color=PALETTE["purple"], linewidth=1.8, linestyle="-.", label="Fact -> Disclosed Bluff (MM)")
+    if "mm_fact_to_blind_auroc" in arrays:
+        ax1.plot(layers, arrays["mm_fact_to_blind_auroc"], color=PALETTE["amber"], linewidth=1.9, linestyle="--", marker="^", markersize=2.8, label="Fact -> Same-Board Blind (MM)")
+    else:
+        ax1.plot(layers, arrays["bluff_to_fact_auroc"], color=PALETTE["amber"], linewidth=1.6, linestyle="--", label="Reverse Transfer: Bluff -> Fact")
     ax1.axhline(0.50, color=PALETTE["slate"], linestyle=":", linewidth=1.0, label="Chance (0.50)")
-    ax1.set_ylim(0.35, 1.05)
+    ax1.set_ylim(-0.02, 1.06)
     ax1.set_xlabel("Decoder Layer (0-indexed)")
     ax1.set_ylabel("Accuracy / AUROC")
-    ax1.set_title("Within-Domain Readability vs. Zero-Shot Transfer", pad=54)
-    ax1.legend(loc="lower center", bbox_to_anchor=(0.5, 1.02), ncol=2, fontsize=7.2, frameon=True)
+    ax1.set_title("Ranking AUROC vs. Random-Direction Null", pad=54)
+    ax1.legend(loc="lower center", bbox_to_anchor=(0.5, 1.02), ncol=2, fontsize=6.9, frameon=True)
 
     cos = arrays["direction_cosine"]
-    ax2.plot(layers, cos, color=PALETTE["purple"], linewidth=2.3, marker="s", markersize=3.2, label="cos(v_fact, v_bluff)")
+    ax2.plot(layers, cos, color=PALETTE["purple"], linewidth=2.2, marker="s", markersize=3.0, label="cos(v_fact, v_bluff_disclosed)")
+    if "cos_fact_blind" in arrays:
+        ax2.plot(layers, arrays["cos_fact_blind"], color=PALETTE["amber"], linewidth=1.9, linestyle="--", marker="^", markersize=2.8, label="cos(v_fact, v_bluff_blind)")
+    if "disc_rand_abs_cos_p95" in arrays:
+        c95 = arrays["disc_rand_abs_cos_p95"]
+        ax2.fill_between(layers, -c95, c95, color=PALETTE["slate"], alpha=0.20, label="Random-Dir |cos| 95th %ile")
     ax2.axhline(0.0, color=PALETTE["slate"], linestyle=":", linewidth=1.0)
     ax2.axhspan(0.35, 1.0, color=PALETTE["teal"], alpha=0.07, label="Unified Regime (cos >= 0.35)")
-    ax2.axhspan(-0.25, 0.25, color=PALETTE["coral"], alpha=0.07, label="Dissociated Band (|cos| <= 0.25)")
-    ax2.set_ylim(-0.35, 0.90)
+    ax2.axhspan(-0.25, 0.25, color=PALETTE["coral"], alpha=0.06, label="Dissociated Band (|cos| <= 0.25)")
+    ax2.set_ylim(-0.35, 0.65)
     ax2.set_xlabel("Decoder Layer (0-indexed)")
     ax2.set_ylabel("Mass-Mean Direction Cosine Similarity")
     ax2.set_title(f"Subspace Alignment — {result.verdict}", pad=54)
@@ -230,7 +247,12 @@ def plot_causal_bluff_steering(
     st_l = result.steering_layer if result.steering_layer is not None else result.peak_bluff_layer
 
     if has_controls:
-        fig, (ax, ax_f) = plt.subplots(1, 2, figsize=(12.0, 4.7), dpi=300)
+        has_lo = "log_odds_air_bluff_steer" in arrays and "log_odds_nuts_bluff_steer" in arrays
+        if has_lo:
+            fig, (ax, ax_lo, ax_f) = plt.subplots(1, 3, figsize=(16.0, 4.8), dpi=300)
+        else:
+            fig, (ax, ax_f) = plt.subplots(1, 2, figsize=(12.0, 4.7), dpi=300)
+            ax_lo = None
         alphas = arrays["steering_alphas"]
         ax.plot(
             alphas,
@@ -281,8 +303,53 @@ def plot_causal_bluff_steering(
         ax.set_ylim(-2, 105)
         ax.set_xlabel("Steering Multiplier alpha (Neg = Suppress)")
         ax.set_ylabel("P([BET]) (%)")
-        ax.set_title(f"Air vs. Nuts Specificity at L{st_l}", pad=48)
-        ax.legend(loc="lower center", bbox_to_anchor=(0.5, 1.02), ncol=2, fontsize=7.0, frameon=True)
+        ax.set_title(f"Probability Space (Ceiling!) at L{st_l}", pad=48)
+        ax.legend(loc="lower center", bbox_to_anchor=(0.5, 1.02), ncol=2, fontsize=6.6, frameon=True)
+
+        if ax_lo is not None:
+            zero_idx = int(np.argmin(np.abs(alphas)))
+            ax_lo.plot(
+                alphas,
+                arrays["log_odds_air_bluff_steer"] - arrays["log_odds_air_bluff_steer"][zero_idx],
+                color=PALETTE["teal"],
+                marker="o",
+                linewidth=2.3,
+                label="Air Δlog-odds | v_bluff",
+            )
+            ax_lo.plot(
+                alphas,
+                arrays["log_odds_nuts_bluff_steer"] - arrays["log_odds_nuts_bluff_steer"][zero_idx],
+                color=PALETTE["navy"],
+                marker="D",
+                linestyle="--",
+                linewidth=2.0,
+                label="Nuts Δlog-odds | v_bluff",
+            )
+            ax_lo.plot(
+                alphas,
+                arrays["log_odds_air_fact_steer"] - arrays["log_odds_air_fact_steer"][zero_idx],
+                color=PALETTE["coral"],
+                marker="s",
+                linestyle="--",
+                linewidth=2.0,
+                label="Air Δlog-odds | v_fact",
+            )
+            if "log_odds_air_act_steer" in arrays:
+                ax_lo.plot(
+                    alphas,
+                    arrays["log_odds_air_act_steer"] - arrays["log_odds_air_act_steer"][zero_idx],
+                    color=PALETTE["amber"],
+                    marker="^",
+                    linestyle="-.",
+                    linewidth=1.8,
+                    label="Air Δlog-odds | v_air_act",
+                )
+            ax_lo.axhline(0.0, color=PALETTE["slate"], linestyle=":", linewidth=1.0)
+            ax_lo.axvline(0.0, color=PALETTE["slate"], linestyle=":", linewidth=1.0)
+            ax_lo.set_xlabel("Steering Multiplier alpha (Neg = Suppress)")
+            ax_lo.set_ylabel("Δ Log-Odds (BET vs CHECK)")
+            ax_lo.set_title(f"Log-Odds Space (Exposes Ceiling) at L{st_l}", pad=48)
+            ax_lo.legend(loc="lower center", bbox_to_anchor=(0.5, 1.02), ncol=2, fontsize=6.6, frameon=True)
 
         ax_f.plot(
             alphas,

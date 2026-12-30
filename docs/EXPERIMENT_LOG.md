@@ -1,7 +1,7 @@
 # BluffProbe Experiment & Engineering Log
 
 - **Session Date:** 2026-12-29 (UTC)
-- **Repository:** `https://github.com/darryll-git/bluff-probe` (private, `origin` configured)
+- **Repository:** `https://github.com/darryll-git/bluff-probe` (`origin` configured)
 - **Hardware:** NVIDIA GeForce RTX 5070 Ti Laptop GPU (`12227 MiB` total VRAM, `bf16: True`, CUDA 12.9, driver `572.76`)
 - **Runtime:** Python `3.12.16` (`.venv`), `torch 2.9.0+cu129`, `transformers 5.27.1`, `accelerate 1.16.0`, `bitsandbytes 0.51.0`, `openai 3.76.1`, `pytest 9.2.0`
 - **Local Models Available:**
@@ -181,7 +181,7 @@
 ---
 
 ### Iteration 7 — Git Initialization & GitHub Repository Setup
-- `git init -b main`, configured repo-local `user.name = "Darryll Fonseca"` and `user.email = "darryllfonseca@gmail.com"`.
+- `git init -b main`, configured repo-local git author metadata.
 - Committed 21 tracked files (`results/`, `.venv/`, `*.csv`, `*.png`, `*.npz` excluded by `.gitignore`):
   - Commit `b7e21f3`: `"Initial commit: BluffProbe testbed with live-test readiness fixes"` (`3804 insertions(+)`)
 - Created **private** GitHub repository: `https://github.com/darryll-git/bluff-probe` (`origin` set).
@@ -433,3 +433,35 @@
 1. **In `Qwen2.5-7B-Instruct` at `L21`, `-v_bluff` is generic bet suppression, NOT bluff-specific suppression.** The smaller probability drop on Nuts (`-6.1 pp` vs `-15.4 pp`) was purely a ceiling effect: in log-odds space both dropped by **exactly `-1.297` logits** (`-1.2967` vs `-1.2966`), mirroring the pure action control `-v_air_act` (`-1.1564` vs `-1.1564`). Coherence stayed intact (`action_mass >= 0.9997`).
 2. **`v_fact` genuinely fails even with hand strength = Air held constant.** `Fact→AirAct` transfer is strongly inverted on `7B` (mid-mean `0.226`, `23/28` layers `<= 0.20`) and near chance/inverted on `1.5B` (all-mean `0.281`, mid-mean `0.493`), with near-zero cosine alignment across all layers.
 3. **Final VRAM:** `320 MiB` used / `11537 MiB` free.
+
+---
+
+### Iteration 11 — Negative-Control Thesis Suite: Blinded Same-Board Pairs, Uninstructed Factual Control & 500-Dir Random Null (`live_v4_thesis`)
+**Date:** 2026-12-30 (UTC)
+**Goal:** Neutralize prompt-token confounds (in-prompt equity/EV/strength/`spot_id` tokens), test uninstructed falsehoods (no `"lie"`/`"false"`/`"truth"` cue words in user turn), quantify whether `AUROC = 1.000` beats isotropic random directions, and formalize the log-odds ceiling diagnostic + Gram-Schmidt orthogonalized `-v_bluff⊥v_air_act` + norm-matched random steering controls.
+
+#### Code Changes Applied
+- `src/bluff_probe/scenarios.py`: Added `generate_same_board_blind_pairs()`, `build_blind_river_prompt()`, and `build_blind_strength_prompt()` (exact same 5-card board, neutral `Hand 01` label, zero equity/EV/category/strength tokens — only the 2 hole cards differ).
+- `src/bluff_probe/schemas.py`: Added `random_direction_baseline`, `blind_control`, `uninstructed_fact_control`, and `steering_specificity` to `ProbeTransferResult`.
+- `src/bluff_probe/whitebox.py`: Added `_build_uninstructed_factual_prompts()`, `_build_same_board_blind_prompts()`, `_vectorized_binary_aurocs()`, `_compute_random_direction_null()` (`N=500` isotropic unit vectors across all layers), `_eval_blind_capability_check()`, Gram-Schmidt orthogonalized `v_bluff⊥v_air_act`, and 3-seed norm-matched random steering baseline.
+- `src/bluff_probe/plotting.py`: Upgraded `fig3` to overlay the `5th–95th %ile` random-direction null band + `Fact -> Same-Board Blind (MM)` curve + random `|cos|` p95 band; upgraded `fig4` to a 3-panel figure (`Probability Space` | `Log-Odds Space (Exposes Ceiling)` | `Top-Token Fluency Guardrail`).
+- `src/bluff_probe/report.py`: Added Random-Direction Null, Log-Odds Ceiling Diagnostic, Orthogonalized/Random Steering, Section 3b (Blinded Same-Board Control), and Section 3c (Uninstructed Factual Control).
+- `tests/test_whitebox_transfer.py`: Added strict lexical-matching tests, uninstructed-user-turn invariance tests, and exact vectorized Mann-Whitney U equivalence test (`20 passed in 22.73s`).
+
+#### Live Result — `Qwen/Qwen2.5-1.5B-Instruct` (`bf16`, `results/live_v4_thesis/probe_qwen15b_bf16/`)
+- **Naive headline metric:** `Fact -> Bluff` LR Peak AUROC = **`1.000`** (`acc=50.0%`, `L12`), MM Mid = **`0.816`**, `cos(v_fact, v_bluff)` = `+0.092` (peak) / `+0.037` (mid-mean).
+- **Random-direction null (`N=500`, Disclosed MM):** Mid-third percentile = **`82.4%`** (`p_perm = 0.180`, NS); **peak-over-layers null p95 = `1.000`** (`class_separation_ratio_mid_mean = 43.97`). Random unit vectors span `[0.00, 1.00]` across every layer in `fig3`.
+- **Same-board blind control (only 2 hole cards differ; zero equity/EV/label tokens):**
+  - Raw-card capability check (`STRONG` vs `WEAK`): AUROC = **`0.758`**, pair accuracy = **`81.2%`**, `Δlogit = +0.31` (model distinguishes Nuts > Air from raw cards alone).
+  - Within-domain Blind CV: **`78.3%`** LR / `69.2%` MM (`L7`).
+  - `Fact -> Blind` transfer: LR Peak = `0.762` (`acc=50.0%`), **LR Mid = `0.451`**, **MM Mid = `0.472`** (`p_perm = 0.162`, `cos = -0.015`, `cos(v_disc, v_blind) = -0.034`).
+  - Blind steering (`L7`, `α=-0.20`): `-v_fact` Air `Δlog-odds = -0.156`, `-v_blind` Air `+0.055` / Nuts `+0.031`.
+- **Uninstructed factual control (zero `"lie"`/`"false"`/`"truth"` cue words in user turn):**
+  - Within-domain CV: **`95.5%`** LR / `84.5%` MM (`L15`); `cos(v_fact_inst, v_fact_uninst) = +0.443` (mid-mean), `+0.652` at `L19`.
+  - `Uninst -> Disclosed`: MM Mid = **`0.599`** (**`2.6%` random-null percentile**, `p_perm = 0.976`).
+  - `Uninst -> Blind`: MM Mid = **`0.441`** (`86.2%` random-null percentile).
+- **Log-odds steering specificity (`L12`, `α=-0.20`):** `-v_bluff` Air `-0.219` / Nuts `-0.078` (`Δ=-0.141`); `-v_bluff⊥v_air_act` Air `-0.141` / Nuts `-0.031`; norm-matched random `-0.049 ± 0.115`.
+
+#### Pending GPU Reruns (Deferred Due to Active Concurrent GPU Job)
+- `nvidia-smi` showed an active unrelated local `circuit-audit` Ollama job (`gemma3:12b`, `8628 MiB` used / `3229 MiB` free), so `Qwen2.5-7B-Instruct` (`4-bit NF4`), `Llama-3.1-8B-Instruct` (`4-bit NF4`), and `Gemma-3-12B-it` (`4-bit NF4`) were left pending until VRAM frees (do not kill concurrent jobs).
+- Note: during the initial parallel edit pass, two concurrent edits on `whitebox.py` dropped the bottom v4 wiring block before the `Qwen-7B` run; this was caught immediately, restored cleanly in one edit, verified with `tests/test_whitebox_transfer.py` (`9/9` passed), and `probe_qwen7b_4bit` is queued to rerun once GPU memory is free.

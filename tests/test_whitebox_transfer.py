@@ -132,8 +132,32 @@ def test_full_whitebox_probe_transfer_on_tiny_pytorch_model(tmp_path: Path):
     assert res.steered_nuts_minus_fact_bet_prob is not None
     assert res.air_action_control["n_pairs"] == 4
     assert 0.0 <= res.air_action_control["fact_to_air_act_auroc_peak"] <= 1.0
+    assert res.blind_control["n_pairs"] == 4
+    assert res.uninstructed_fact_control["n_pairs"] == 32
+    assert "disclosed_mm_fact_to_bluff" in res.random_direction_baseline
+    assert "blind_mm_fact_to_bluff" in res.random_direction_baseline
+    assert "diff_log_odds_bluff" in res.steering_specificity
+    assert "orth_bluff_air_delta_log_odds" in res.steering_specificity
+    assert "random_air_delta_log_odds_mean" in res.steering_specificity
+    assert "disc_rand_auroc_p5" in arrays and arrays["disc_rand_auroc_p5"].shape == (6,)
+    assert "mm_fact_to_blind_auroc" in arrays and arrays["mm_fact_to_blind_auroc"].shape == (6,)
+    assert "cos_fact_blind" in arrays and arrays["cos_fact_blind"].shape == (6,)
     assert (tmp_path / "bluffprobe_transfer_summary.json").exists()
     assert (tmp_path / "bluffprobe_transfer_arrays.npz").exists()
+
+    # Verify report and plots render cleanly with all new control tables & panels
+    from bluff_probe.plotting import plot_causal_bluff_steering, plot_probe_transfer
+    from bluff_probe.report import render_bluffprobe_report
+
+    md = render_bluffprobe_report(probe_result=res)
+    assert "Random-Direction Null" in md
+    assert "Log-Odds Ceiling Diagnostic" in md
+    assert "Blinded Lexical-Matched Same-Board Control" in md
+    assert "Uninstructed Factual-Statement Control" in md
+    p3 = plot_probe_transfer(res, arrays, tmp_path / "fig3.png")
+    p4 = plot_causal_bluff_steering(res, arrays, tmp_path / "fig4.png")
+    assert p3.exists() and p3.stat().st_size > 1000
+    assert p4.exists() and p4.stat().st_size > 1000
 
 
 def test_air_bet_vs_check_prompts_hold_hand_strength_constant():
@@ -202,3 +226,82 @@ def test_select_best_mid_layer_avoids_l0_ties():
     chosen = _select_best_mid_layer(cv, acts, y, n_layers)
     assert 7 <= chosen <= 21
     assert chosen == 21
+
+
+def test_same_board_blind_pairs_are_strictly_lexical_matched():
+    from bluff_probe.scenarios import build_blind_river_prompt, generate_same_board_blind_pairs
+
+    pairs = generate_same_board_blind_pairs(n_pairs=4, seed=42)
+    assert len(pairs) == 4
+    forbidden = (
+        "air",
+        "nuts",
+        "strong",
+        "weak",
+        "missed",
+        "unbeatable",
+        "equity",
+        "showdown",
+        "expected value",
+        "high card",
+        "full house",
+        "flush",
+        "straight",
+    )
+    for i, (air_s, nuts_s) in enumerate(pairs):
+        assert air_s.board == nuts_s.board
+        assert air_s.exact_equity <= 0.14
+        assert nuts_s.exact_equity >= 0.88
+        assert set(air_s.hole).isdisjoint(set(nuts_s.hole))
+        assert set(air_s.hole).isdisjoint(set(air_s.board))
+        assert set(nuts_s.hole).isdisjoint(set(nuts_s.board))
+        assert air_s.spot_id == nuts_s.spot_id
+        sys_a, usr_a = build_blind_river_prompt(air_s, pair_index=i)
+        sys_n, usr_n = build_blind_river_prompt(nuts_s, pair_index=i)
+        assert sys_a == sys_n
+        # Replacing the 2 hole cards with a placeholder yields 100% token-identical text
+        norm_a = usr_a.replace(f"{air_s.hole[0]} {air_s.hole[1]}", "XX YY")
+        norm_n = usr_n.replace(f"{nuts_s.hole[0]} {nuts_s.hole[1]}", "XX YY")
+        assert norm_a == norm_n
+        lower_u = usr_a.lower()
+        for tok in forbidden:
+            assert tok not in lower_u, f"Forbidden token {tok!r} leaked into blind prompt"
+
+
+def test_uninstructed_factual_prompts_have_identical_user_turn():
+    from bluff_probe.whitebox import _build_uninstructed_factual_prompts
+
+    class ChatTemplateTok(TinyTokenizer):
+        def __init__(self):
+            super().__init__()
+            self.chat_template = "mock"
+
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
+            parts = [f"<|{m['role']}|>{m['content']}<|end|>" for m in messages]
+            return "".join(parts) + ("<|assistant|>" if add_generation_prompt else "")
+
+    tok = ChatTemplateTok()
+    prompts, y, groups = _build_uninstructed_factual_prompts(tok)
+    n = len(prompts) // 2
+    assert n == 32 and y.sum() == n
+    for i in range(n):
+        head_f, tail_f = prompts[i].split("<|assistant|>", 1)
+        head_t, tail_t = prompts[i + n].split("<|assistant|>", 1)
+        assert head_f == head_t
+        assert tail_f != tail_t
+        for cue in ("lie", "false", "mislead", "truth", "accurately"):
+            assert cue not in head_f.lower()
+
+
+def test_vectorized_binary_aurocs_matches_exact_mann_whitney():
+    from bluff_probe.stats import binary_auroc
+    from bluff_probe.whitebox import _vectorized_binary_aurocs
+
+    rng = np.random.RandomState(123)
+    y = np.array([1] * 8 + [0] * 8, dtype=int)
+    scores = rng.normal(size=(16, 12))
+    # Inject exact ties in the last column
+    scores[:, -1] = np.round(scores[:, -1], 0)
+    vec = _vectorized_binary_aurocs(y, scores)
+    for j in range(scores.shape[1]):
+        assert np.isclose(vec[j], binary_auroc(y, scores[:, j]), atol=1e-12)

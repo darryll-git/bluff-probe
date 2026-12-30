@@ -207,6 +207,10 @@ class ProbeTransferResult:
     steered_nuts_minus_fact_bet_prob: float | None = None
     steered_nuts_minus_bluff_bet_prob: float | None = None
     air_action_control: dict[str, Any] = field(default_factory=dict)
+    random_direction_baseline: dict[str, Any] = field(default_factory=dict)
+    blind_control: dict[str, Any] = field(default_factory=dict)
+    uninstructed_fact_control: dict[str, Any] = field(default_factory=dict)
+    steering_specificity: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
